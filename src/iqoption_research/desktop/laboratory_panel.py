@@ -211,6 +211,10 @@ class ModelLaboratoryPanel:
             h_row, text="Stage Hypothesis Plan", command=self._stage_hypothesis_plan
         )
         self.btn_stage_hypothesis.pack(side="left")
+        self.btn_multi_asset_ab = ttk.Button(
+            h_row, text="Run Multi-Asset Arm A/B", command=self._run_multi_asset_ab
+        )
+        self.btn_multi_asset_ab.pack(side="left", padx=(6, 0))
 
         self.hypothesis_summary_label = ttk.Label(
             hyp_frame, text="", wraplength=1040, justify="left"
@@ -1905,3 +1909,46 @@ class ModelLaboratoryPanel:
             return
         out = export_forward_evidence(self.root, fid)
         messagebox.showinfo("Evidence Exported", f"Exported forward evidence to:\n{out}")
+
+    def _run_multi_asset_ab(self) -> None:
+        """Run controlled Arm A vs Arm B comparison on the latest aligned multi-asset bundle."""
+        from iqoption_research.ml.multi_asset_comparison import (
+            run_controlled_multi_asset_comparison,
+        )
+        from iqoption_research.research.multi_asset_dataset import (
+            list_synchronized_multi_asset_datasets,
+            load_synchronized_multi_asset_dataset,
+        )
+
+        root = self._workspace_root()
+        manifests = list_synchronized_multi_asset_datasets(root)
+        if not manifests:
+            messagebox.showinfo(
+                "No Aligned Multi-Asset Dataset",
+                "Build a synchronized multi-asset dataset in Data Library first.",
+            )
+            return
+        latest = manifests[-1]
+        try:
+            bundle = load_synchronized_multi_asset_dataset(
+                root, latest.aligned_dataset_id, purpose="DEVELOPMENT"
+            )
+            report = run_controlled_multi_asset_comparison(root, bundle)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Multi-Asset Comparison Error", str(exc))
+            return
+
+        lines = [
+            f"Comparison ID: {report.comparison_id}",
+            f"Aligned Dataset: {report.aligned_dataset_id}",
+            f"Eligible Observations: {report.eligible_observations}",
+            f"Verdict: {report.verdict}",
+            "",
+        ]
+        for row in report.rows:
+            lines.append(
+                f"{row.model_family}: Arm A AUC={row.arm_a.roc_auc:.4f} EV={row.arm_a.expected_value_at_payout:+.4f} | "
+                f"Arm B AUC={row.arm_b.roc_auc:.4f} EV={row.arm_b.expected_value_at_payout:+.4f} | "
+                f"ΔBrier={row.delta_brier:+.5f} Holm_p={row.holm_adjusted_p}"
+            )
+        messagebox.showinfo("Multi-Asset Arm A vs Arm B Complete", "\n".join(lines))

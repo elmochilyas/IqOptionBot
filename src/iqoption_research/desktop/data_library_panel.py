@@ -472,7 +472,14 @@ class DataLibraryPanel(ttk.Frame):
             command=self._open_advanced_manifest_modal,
             state="disabled",
         )
-        self.btn_view_manifest.pack(side="left")
+        self.btn_view_manifest.pack(side="left", padx=(0, SPACING["xs"]))
+        self.btn_align_multi_asset = ttk.Button(
+            btn_bar,
+            text="Align Multi-Asset",
+            command=self._align_selected_multi_asset,
+            state="normal",
+        )
+        self.btn_align_multi_asset.pack(side="left")
 
         self.ds_empty = EmptyState(
             body,
@@ -1366,3 +1373,62 @@ class DataLibraryPanel(ttk.Frame):
         cc = getattr(self.dashboard, "collection_center", None)
         if cc is not None and hasattr(cc, "select_job"):
             cc.select_job(job_id)
+
+    def _align_selected_multi_asset(self) -> None:
+        """Align the selected target snapshot with compatible non-OTC auxiliary snapshots."""
+        from iqoption_research.research.multi_asset_dataset import (
+            build_synchronized_multi_asset_dataset,
+        )
+
+        selected_id = self._selected_snapshot_id
+        if not selected_id:
+            messagebox.showinfo(
+                "Select Target Snapshot",
+                "Select a primary EURUSD research snapshot first, then click Align Multi-Asset.",
+            )
+            return
+        target_snap = next(
+            (s for s in self._snapshots if s.manifest.snapshot_id == selected_id), None
+        )
+        if target_snap is None:
+            return
+        tf_sec = int(target_snap.manifest.candle_size_seconds)
+        target_sym = target_snap.manifest.symbol.upper()
+        # Pick the most recent compatible non-OTC snapshot per auxiliary symbol
+        aux_by_sym: dict[str, str] = {}
+        for snap in self._snapshots:
+            sym = snap.manifest.symbol.upper()
+            if sym == target_sym or "OTC" in sym:
+                continue
+            if int(snap.manifest.candle_size_seconds) != tf_sec:
+                continue
+            if sym not in aux_by_sym:
+                aux_by_sym[sym] = snap.manifest.snapshot_id
+        if not aux_by_sym:
+            messagebox.showwarning(
+                "No Auxiliary Snapshots",
+                f"No verified regular-market auxiliary snapshots with timeframe {tf_sec}s were found.",
+            )
+            return
+        try:
+            bundle = build_synchronized_multi_asset_dataset(
+                self.workspace_root,
+                target_snap.manifest.snapshot_id,
+                list(aux_by_sym.values()),
+                purpose="DEVELOPMENT",
+                save=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Multi-Asset Alignment Error", str(exc))
+            return
+        cov_lines = "\n".join(
+            f"- {c.symbol}: {c.aligned_matched_candles}/{bundle.manifest.target_candle_count} "
+            f"({c.coverage_ratio * 100:.1f}%)"
+            for c in bundle.manifest.asset_coverages
+        )
+        messagebox.showinfo(
+            "Multi-Asset Dataset Aligned",
+            f"ID: {bundle.manifest.aligned_dataset_id}\n"
+            f"Common eligible bars: {bundle.manifest.common_eligible_count}\n"
+            f"Missing boundaries: {bundle.manifest.missing_boundary_count}\n\n{cov_lines}",
+        )

@@ -320,6 +320,23 @@ class CollectionCenterPanel:
         )
         self.btn_refresh_jobs.pack(side="left", padx=(4, 0))
 
+        # 7. Multi-Asset Backfill Selection
+        ttk.Label(cfg_frame, text="Multi-Asset Batch:").grid(row=9, column=0, sticky="w", pady=4)
+        ma_frame = ttk.Frame(cfg_frame)
+        ma_frame.grid(row=9, column=1, sticky="ew", pady=4, padx=4)
+        self.multi_asset_vars: dict[str, tk.BooleanVar] = {}
+        for sym in ("EURUSD", "GBPUSD", "USDJPY", "EURGBP"):
+            var = tk.BooleanVar(value=(sym == "EURUSD"))
+            self.multi_asset_vars[sym] = var
+            ttk.Checkbutton(ma_frame, text=sym, variable=var).pack(side="left", padx=(0, 6))
+        self.btn_multi_asset_backfill = ttk.Button(
+            ma_frame,
+            text="Run Multi-Asset Backfill",
+            command=self._start_multi_asset_backfill,
+            width=22,
+        )
+        self.btn_multi_asset_backfill.pack(side="right")
+
     def _make_preset_handler(self, days: int) -> Callable[[], None]:
         return lambda: self._apply_preset(days)
 
@@ -1105,6 +1122,113 @@ class CollectionCenterPanel:
             err_msg = str(exc)
             logger.error("Collection thread error: %s", err_msg)
             self._dispatch_to_ui(lambda: self._on_collection_failed(err_msg, generation, job_id))
+
+    def get_selected_multi_assets(self) -> list[str]:
+        """Return checked regular-market symbols for multi-asset backfill."""
+        return [sym for sym, var in self.multi_asset_vars.items() if var.get()]
+
+    def _start_multi_asset_backfill(self) -> None:
+        if self._active_operation is not None:
+            messagebox.showwarning(
+                "Operation in Progress",
+                f"An operation ({self._active_operation}) is currently in progress. Please wait.",
+            )
+            return
+        selected = self.get_selected_multi_assets()
+        if not selected:
+            messagebox.showwarning("No Assets Selected", "Select at least one asset.")
+            return
+        from iqoption_research.market_data.multi_asset_backfill import MultiAssetBackfillCoordinator
+
+        verified, blocked = MultiAssetBackfillCoordinator.validate_requested_symbols(selected)
+        for b in blocked:
+            self._log(f"[{b.symbol}] {b.status}: {b.error}")
+        if not verified:
+            messagebox.showwarning(
+                "No Verified Assets",
+                "None of the selected assets are verified for regular-market collection yet.",
+            )
+            return
+
+        selected_account_label = self.combo_account.get()
+        selected_account_id = self._accounts_map.get(selected_account_label)
+        if not selected_account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Please select an authorized broker account from the vault before starting backfill.",
+            )
+            return
+
+        start_iso = self.entry_start_utc.get().strip()
+        end_iso = self.entry_end_utc.get().strip()
+        tf_str = self.combo_timeframe.get().split()[0] if self.combo_timeframe.get() else "60"
+        tf_sec = int(tf_str)
+
+        if not messagebox.askyesno(
+            "Confirm Multi-Asset Backfill",
+            f"Run sequential read-only backfill for {', '.join(verified)} "
+            f"({start_iso} to {end_iso}, {tf_sec}s) using one shared session?",
+        ):
+            return
+
+        self._next_operation_generation()
+        self._cancel_requested = False
+        self._set_controls_state("collection")
+        self._log(f"Starting multi-asset backfill for {', '.join(verified)}...")
+
+        def _worker() -> None:
+            import asyncio
+
+            from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+
+            async def _run() -> Any:
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True, account_id=selected_account_id
+                )
+                try:
+                    ma = MultiAssetBackfillCoordinator(self.coordinator)
+                    return await ma.run_backfill(
+                        symbols=selected,
+                        start_utc=start_iso,
+                        end_utc=end_iso,
+                        client=client,
+                        timeframe_seconds=tf_sec,
+                        account_id=selected_account_id,
+                        account_label=selected_account_label,
+                        operator_authorized=True,
+                        cancel_token=lambda: self._cancel_requested,
+                        progress_cb=lambda sym, prog: self._dispatch_to_ui(
+                            lambda: self._log(
+                                f"[{sym}] pages={prog.pages_fetched} retained={prog.total_candles_retained} gaps={prog.gap_count}"
+                            )
+                        ),
+                    )
+                finally:
+                    await cleanup()
+
+            try:
+                res = asyncio.run(_run())
+
+                def _done() -> None:
+                    self._set_controls_state("idle")
+                    for r in res.asset_reports:
+                        self._log(
+                            f"[{r.symbol}] {r.status} | retained={r.retained_candles} | gaps={r.gap_count} | snapshot={r.snapshot_id or '--'}"
+                        )
+                    self._refresh_jobs()
+
+                self._dispatch_to_ui(_done)
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+                self._dispatch_to_ui(
+                    lambda: (
+                        self._set_controls_state("idle"),
+                        self._log(f"Multi-asset backfill failed: {err}"),
+                    )
+                )
+
+        self._worker_thread = threading.Thread(target=_worker, daemon=True)
+        self._worker_thread.start()
 
     def _on_collection_progress(
         self, prog: CollectionProgress, generation: int, job_id: str

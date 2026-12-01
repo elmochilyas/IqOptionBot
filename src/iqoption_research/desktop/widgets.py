@@ -152,6 +152,7 @@ class KPICard(tk.Frame):
         icon: str = "•",
         *,
         tone: str = "neutral",
+        compact: bool = False,
     ) -> None:
         super().__init__(
             parent,
@@ -161,7 +162,12 @@ class KPICard(tk.Frame):
             bd=0,
         )
         self._tone = tone
-        inner = ttk.Frame(self, style="Surface.TFrame", padding=SPACING["card"])
+        self._compact = compact
+        inner = ttk.Frame(
+            self,
+            style="Surface.TFrame",
+            padding=(SPACING["m"], SPACING["s"]) if compact else SPACING["card"],
+        )
         inner.pack(fill="both", expand=True)
 
         top = ttk.Frame(inner, style="Surface.TFrame")
@@ -170,8 +176,12 @@ class KPICard(tk.Frame):
         self._title = ttk.Label(top, text=title.upper(), style="CardTitle.TLabel")
         self._title.pack(side="left")
 
-        self._value = ttk.Label(inner, text="—", style=KPI_TONE_STYLE.get(tone, "CardKPI.TLabel"))
-        self._value.pack(anchor="w", pady=(SPACING["s"], SPACING["xs"]))
+        val_style = "Heading.TLabel" if compact else KPI_TONE_STYLE.get(tone, "CardKPI.TLabel")
+        self._value = ttk.Label(inner, text="—", style=val_style)
+        self._value.pack(
+            anchor="w",
+            pady=(SPACING["xs"], 2) if compact else (SPACING["s"], SPACING["xs"]),
+        )
 
         self._note = ttk.Label(inner, text="", style="CardNote.TLabel", wraplength=210)
         self._note.pack(anchor="w")
@@ -189,7 +199,10 @@ class KPICard(tk.Frame):
             self._note.configure(text=note)
         if tone is not None:
             self._tone = tone
-        self._value.configure(style=KPI_TONE_STYLE.get(self._tone, "CardKPI.TLabel"))
+        if self._compact:
+            self._value.configure(style=TONE_STYLE.get(self._tone, "Heading.TLabel"))
+        else:
+            self._value.configure(style=KPI_TONE_STYLE.get(self._tone, "CardKPI.TLabel"))
 
 
 class StatusCard(ttk.Frame):
@@ -340,46 +353,85 @@ class DataTable(ttk.Frame):
         columns: Sequence[tuple[str, str, int]],
         *,
         searchable: bool = True,
+        search_label: str = "Search:",
+        filter_column: str | None = None,
+        filter_label: str = "Filter:",
+        show_count: bool = True,
         empty_title: str = "Nothing here yet",
         empty_hint: str = "",
         on_select: Callable[[dict[str, Any]], None] | None = None,
         row_height: int | None = None,
+        height: int | None = None,
+        horizontal_scroll: bool = False,
     ) -> None:
         super().__init__(parent, style="TFrame")
         self._columns = list(columns)
         self._on_select = on_select
+        self._filter_column = filter_column
+        self._show_count = show_count
         self._rows: list[dict[str, Any]] = []
         self._visible: list[dict[str, Any]] = []
 
         self._search: ttk.Entry | None = None
-        if searchable:
+        self._filter_combo: ttk.Combobox | None = None
+        self._count_label: ttk.Label | None = None
+        if searchable or filter_column is not None or show_count:
             bar = ttk.Frame(self, style="TFrame")
-            bar.pack(fill="x", pady=(0, SPACING["s"]))
-            self._search = ttk.Entry(bar)
-            self._search.pack(side="left", fill="x", expand=True)
-            self._search.bind("<KeyRelease>", lambda _e: self._apply_filter())
-            ttk.Button(bar, text="Clear", command=self._clear_search).pack(
-                side="left", padx=(SPACING["s"], 0)
-            )
+            bar.pack(fill="x", pady=(0, SPACING["xs"]))
+            if searchable:
+                ttk.Label(bar, text=search_label, style="Secondary.TLabel").pack(
+                    side="left", padx=(0, SPACING["xs"])
+                )
+                self._search = ttk.Entry(bar)
+                self._search.pack(side="left", fill="x", expand=True)
+                self._search.bind("<KeyRelease>", lambda _e: self._apply_filter())
+                ttk.Button(bar, text="Clear", command=self._clear_search).pack(
+                    side="left", padx=(SPACING["xs"], SPACING["s"])
+                )
+            if filter_column is not None:
+                ttk.Label(bar, text=filter_label, style="Secondary.TLabel").pack(
+                    side="left", padx=(0, SPACING["xs"])
+                )
+                self._filter_combo = ttk.Combobox(bar, state="readonly", width=22, values=["All"])
+                self._filter_combo.set("All")
+                self._filter_combo.pack(side="left", padx=(0, SPACING["s"]))
+                self._filter_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
+            if show_count:
+                self._count_label = ttk.Label(bar, text="0 of 0", style="Secondary.TLabel")
+                self._count_label.pack(side="right")
 
         body = ttk.Frame(self, style="TFrame")
         body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
         ids = [c[0] for c in self._columns]
-        self._tree = ttk.Treeview(
-            body,
-            columns=ids,
-            show="headings",
-            selectmode="browse",
-        )
+        tree_kwargs: dict[str, Any] = {
+            "columns": ids,
+            "show": "headings",
+            "selectmode": "browse",
+        }
+        if height is not None:
+            tree_kwargs["height"] = height
+        self._tree = ttk.Treeview(body, **tree_kwargs)
         if row_height is not None:
             ttk.Style(self).configure("Treeview", rowheight=row_height)
         for col_id, heading, width in self._columns:
             self._tree.heading(col_id, text=heading, command=self._make_sort_cmd(col_id))
-            self._tree.column(col_id, width=width, anchor="w", stretch=True)
+            self._tree.column(
+                col_id,
+                width=width,
+                minwidth=min(width, 60),
+                anchor="w",
+                stretch=not horizontal_scroll,
+            )
         scroll_y = ttk.Scrollbar(body, orient="vertical", command=self._tree.yview)
         self._tree.configure(yscrollcommand=scroll_y.set)
-        self._tree.pack(side="left", fill="both", expand=True)
-        scroll_y.pack(side="right", fill="y")
+        self._tree.grid(row=0, column=0, sticky="nsew")
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        if horizontal_scroll:
+            scroll_x = ttk.Scrollbar(body, orient="horizontal", command=self._tree.xview)
+            self._tree.configure(xscrollcommand=scroll_x.set)
+            scroll_x.grid(row=1, column=0, sticky="ew")
         if self._on_select is not None:
             self._tree.bind("<<TreeviewSelect>>", self._on_select_event)
 
@@ -391,6 +443,16 @@ class DataTable(ttk.Frame):
     # --- public API -------------------------------------------------------
     def set_rows(self, rows: Sequence[dict[str, Any]]) -> None:
         self._rows = [dict(r) for r in rows]
+        if self._filter_combo is not None and self._filter_column is not None:
+            current = self._filter_combo.get() or "All"
+            vals = sorted({
+                str(r.get(self._filter_column, "")).strip()
+                for r in self._rows
+                if r.get(self._filter_column)
+            })
+            options = ["All", *vals]
+            self._filter_combo.configure(values=options)
+            self._filter_combo.set(current if current in options else "All")
         self._apply_filter()
 
     def rows(self) -> list[dict[str, Any]]:
@@ -425,16 +487,26 @@ class DataTable(ttk.Frame):
     def _clear_search(self) -> None:
         if self._search is not None:
             self._search.delete(0, "end")
+        if self._filter_combo is not None:
+            self._filter_combo.set("All")
         self._apply_filter()
 
     def _apply_filter(self) -> None:
         query = self._search.get().strip().lower() if self._search is not None else ""
+        selected_filter = self._filter_combo.get() if self._filter_combo is not None else "All"
         visible = [
             r
             for r in self._rows
-            if not query
-            or any(query in str(r.get(cid, "")).lower() for cid, _, _ in self._columns)
-            or query in str(r.get("_search_blob", "")).lower()
+            if (
+                not query
+                or any(query in str(r.get(cid, "")).lower() for cid, _, _ in self._columns)
+                or query in str(r.get("_search_blob", "")).lower()
+            )
+            and (
+                self._filter_column is None
+                or selected_filter in ("", "All")
+                or str(r.get(self._filter_column, "")) == selected_filter
+            )
         ]
         if self._sort_column:
             key = self._sort_column
@@ -455,10 +527,12 @@ class DataTable(ttk.Frame):
                 values=[row.get(cid, "") for cid, _, _ in self._columns],
             )
         self._visible = visible
+        if self._count_label is not None:
+            self._count_label.configure(text=f"Showing {len(visible)} of {len(self._rows)}")
         if visible:
-            self._empty.pack_forget()
+            self._empty.grid_forget()
         else:
-            self._empty.pack(fill="both", expand=True)
+            self._empty.grid(row=0, column=0, sticky="nsew")
 
     def _make_sort_cmd(self, column: str) -> Callable[[], None]:
         return lambda: self._sort_by(column)

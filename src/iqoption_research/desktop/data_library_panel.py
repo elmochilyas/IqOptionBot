@@ -8,6 +8,7 @@ import logging
 import os
 import tkinter as tk
 from concurrent.futures import Future
+from datetime import UTC, datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any
@@ -23,6 +24,7 @@ from iqoption_research.desktop.widgets import (
     StatusChip,
 )
 from iqoption_research.market_data.collection_engine import (
+    CollectionCheckpoint,
     CollectionProgress,
     HistoricalCollectionCoordinator,
 )
@@ -40,6 +42,33 @@ from iqoption_research.research.reservations import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _format_utc(value: str | int | float | None, *, include_time: bool = True) -> str:
+    """Format an ISO timestamp or epoch seconds as 'YYYY-MM-DD HH:MM UTC' (or 'Unknown')."""
+    if value is None or value == "":
+        return "Unknown"
+    try:
+        if isinstance(value, (int, float)):
+            dt = datetime.fromtimestamp(float(value), UTC)
+        else:
+            text = str(value).strip()
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            dt = datetime.fromisoformat(text)
+            dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return dt.strftime("%Y-%m-%d %H:%M UTC" if include_time else "%Y-%m-%d")
+    except Exception:  # noqa: BLE001
+        return str(value)
+
+
+def _format_range(start: str | int | float | None, end: str | int | float | None) -> str:
+    """Format a UTC range, preserving intraday time while keeping multi-day ranges compact."""
+    s_fmt = _format_utc(start, include_time=True)
+    e_fmt = _format_utc(end, include_time=True)
+    if s_fmt == "Unknown" and e_fmt == "Unknown":
+        return "Unknown"
+    return f"{s_fmt} → {e_fmt}"
 
 
 def _human_dataset_name(snapshot: ResearchDatasetSnapshot) -> str:
@@ -62,9 +91,9 @@ def _format_provenance(breakdown: dict[str, int], total: int) -> str:
     legacy = int(breakdown.get("LEGACY_AUTHENTIC_COLLECTION", 0))
     live = int(breakdown.get("EXTENDED_LIVE_COLLECTION", 0))
     if legacy == total:
-        return "Catalog (100%)"
+        return "Authentic Catalog (100%)"
     if live == total:
-        return "Live Obs (100%)"
+        return "Extended Live (100%)"
     parts: list[str] = []
     if legacy:
         parts.append(f"Catalog {legacy:,}")
@@ -76,37 +105,55 @@ def _format_provenance(breakdown: dict[str, int], total: int) -> str:
     return " · ".join(parts) if parts else "Mixed"
 
 
+def _format_provenance_lines(breakdown: dict[str, int]) -> str:
+    """Render provenance breakdown as readable label-value lines instead of raw dict repr."""
+    if not breakdown:
+        return "Unknown"
+    label_map = {
+        "LEGACY_AUTHENTIC_COLLECTION": "Authentic catalog",
+        "EXTENDED_LIVE_COLLECTION": "Extended live",
+    }
+    lines: list[str] = []
+    for key, count in breakdown.items():
+        label = label_map.get(key, key.replace("_", " ").title())
+        lines.append(f"{label}: {int(count):,} candles")
+    return "\n".join(lines)
+
+
 def _classify_reservation(
     reservations: ReservationManifest | None,
     reservation_err: str | None,
     from_ts: int,
     to_ts: int,
     snapshot_id: str,
-) -> tuple[str, str, str]:
-    """Return (purpose_label, protection_label, dev_eligibility_detail)."""
+) -> tuple[str, str, str, list[str]]:
+    """Return (purpose_label, protection_label, dev_eligibility_detail, overlap_ids)."""
     if reservations is None:
         reason = reservation_err or "Reservation metadata unavailable"
         return (
             "Unknown",
             "Unknown (No Reservation)",
             f"UNKNOWN ({reason})",
+            [],
         )
     try:
         info = reservations.assert_development_allowed(
             from_ts, to_ts, purpose="DEVELOPMENT", snapshot_id=snapshot_id
         )
-        overlaps = [str(item.get("id", "")) for item in info.get("overlaps", [])]
-        overlap_str = "/".join(x for x in overlaps if x) or "Development"
+        overlaps = [str(item.get("id", "")) for item in info.get("overlaps", []) if item.get("id")]
+        overlap_str = "/".join(overlaps) or "Development"
         return (
             f"{overlap_str} Dev",
-            "Development Allowed",
+            "Dev Allowed (Guarded)",
             f"ELIGIBLE ({overlap_str} Development)",
+            overlaps,
         )
     except ReservationError as exc:
         return (
             "Confirmatory (R3)",
-            "BLOCKED (R3 Confirmatory)",
+            "Blocked in Dev Guards (R3)",
             f"BLOCKED FOR DEVELOPMENT ({exc})",
+            ["R3"],
         )
 
 
@@ -134,10 +181,64 @@ def _find_matching_partition_manifest(
     return None
 
 
+def _read_job_receipt_metadata(
+    coord: HistoricalCollectionCoordinator, job: CollectionProgress
+) -> dict[str, Any]:
+    """Read authoritative receipt timestamps and checkpoint presence for a historical job."""
+    ckpt_file = coord.checkpoints_dir / f"{job.job_id}.json"
+    if not ckpt_file.is_file():
+        return {
+            "has_checkpoint": False,
+            "actual_from_ts": None,
+            "actual_to_ts": None,
+            "receipt_candles": None,
+        }
+    try:
+        ckpt = CollectionCheckpoint.load(ckpt_file)
+    except Exception:  # noqa: BLE001
+        return {
+            "has_checkpoint": False,
+            "actual_from_ts": None,
+            "actual_to_ts": None,
+            "receipt_candles": None,
+        }
+
+    r_starts: list[int] = []
+    r_ends: list[int] = []
+    r_candles = 0
+    r_found = 0
+    for rid in ckpt.receipt_ids:
+        rf = coord.receipts_dir / f"{rid}.json"
+        if not rf.is_file():
+            continue
+        try:
+            rd = json.loads(rf.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Skipping unreadable receipt %s: %s", rf, exc)
+            continue
+        r_found += 1
+        if rd.get("from_ts") is not None:
+            r_starts.append(int(rd["from_ts"]))
+        if rd.get("to_ts") is not None:
+            r_ends.append(int(rd["to_ts"]))
+        if rd.get("candle_count") is not None:
+            r_candles += int(rd["candle_count"])
+
+    return {
+        "has_checkpoint": True,
+        "actual_from_ts": min(r_starts) if r_starts else None,
+        "actual_to_ts": max(r_ends) if r_ends else None,
+        "receipt_candles": r_candles if r_found > 0 else None,
+        "receipts_on_disk": r_found,
+    }
+
+
 def _read_library_state(root: Path) -> dict[str, Any]:
     """Load snapshots, collection jobs, observation sessions, and reservations off-thread."""
     snapshots = ResearchDatasetManager(root).list_snapshots()
-    hist_jobs = HistoricalCollectionCoordinator(root).list_jobs()
+    coord = HistoricalCollectionCoordinator(root)
+    hist_jobs = coord.list_jobs()
+    hist_meta = {j.job_id: _read_job_receipt_metadata(coord, j) for j in hist_jobs}
     obs_sessions = load_observation_library(root)
 
     res_path = reservation_path(root)
@@ -160,11 +261,39 @@ def _read_library_state(root: Path) -> dict[str, Any]:
     return {
         "snapshots": snapshots,
         "hist_jobs": hist_jobs,
+        "hist_meta": hist_meta,
         "obs_sessions": obs_sessions,
         "reservations": reservations,
         "reservation_err": reservation_err,
         "partitions_by_snapshot": partitions_by_snapshot,
     }
+
+
+class _ScrollableBody(ttk.Frame):
+    """Scrollable surface container so detail panels never clip at smaller heights."""
+
+    def __init__(self, parent: tk.Misc) -> None:
+        super().__init__(parent, style="Surface.TFrame")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+
+        self._canvas = tk.Canvas(self, bg=COLORS["surface"], highlightthickness=0, bd=0)
+        self._scroll_y = ttk.Scrollbar(self, orient="vertical", command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=self._scroll_y.set)
+        self._canvas.grid(row=0, column=0, sticky="nsew")
+        self._scroll_y.grid(row=0, column=1, sticky="ns")
+
+        self.inner = ttk.Frame(self._canvas, style="Surface.TFrame")
+        self._win_id = self._canvas.create_window((0, 0), window=self.inner, anchor="nw")
+
+        self.inner.bind("<Configure>", self._on_inner_configure)
+        self._canvas.bind("<Configure>", self._on_canvas_configure)
+
+    def _on_inner_configure(self, _event: object = None) -> None:
+        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event: tk.Event[tk.Canvas]) -> None:
+        self._canvas.itemconfigure(self._win_id, width=event.width)
 
 
 class DataLibraryPanel(ttk.Frame):
@@ -177,7 +306,7 @@ class DataLibraryPanel(ttk.Frame):
         dashboard: Any = None,
         root: Path | None = None,
     ) -> None:
-        super().__init__(parent, style="TFrame", padding=SPACING["l"])
+        super().__init__(parent, style="TFrame", padding=SPACING["m"])
         self.dashboard = dashboard
         self.root = Path(root if root is not None else dashboard.root)
 
@@ -186,9 +315,11 @@ class DataLibraryPanel(ttk.Frame):
         self._integrity_cache: dict[str, str] = {}
         self._partitions_by_snapshot: dict[str, PartitionManifest | None] = {}
         self._hist_jobs_by_id: dict[str, CollectionProgress] = {}
+        self._hist_meta_by_id: dict[str, dict[str, Any]] = {}
         self._obs_sessions_by_id: dict[str, dict[str, Any]] = {}
         self._reservations: ReservationManifest | None = None
         self._reservation_err: str | None = None
+        self._reservation_rows_by_id: dict[str, dict[str, Any]] = {}
 
         self._selected_snapshot_id: str | None = None
         self._selected_session_key: str | None = None
@@ -206,12 +337,12 @@ class DataLibraryPanel(ttk.Frame):
     # --- Layout Construction -----------------------------------------------
     def _build_header(self) -> None:
         hdr_row = ttk.Frame(self, style="TFrame")
-        hdr_row.pack(fill="x", pady=(0, SPACING["m"]))
+        hdr_row.pack(fill="x", pady=(0, SPACING["s"]))
 
         SectionHeader(
             hdr_row,
             "Data Library",
-            "Registered research snapshots, collection sessions, and chronological reservations — offline metadata only.",
+            "Registered snapshots, collection sessions, and data reservations — offline metadata only.",
         ).pack(side="left", fill="x", expand=True)
 
         actions = ttk.Frame(hdr_row, style="TFrame")
@@ -222,35 +353,43 @@ class DataLibraryPanel(ttk.Frame):
         self.btn_refresh.pack(side="left")
 
         self.progress = ProgressPanel(self)
-        self.progress.pack(fill="x", pady=(0, SPACING["s"]))
+        self.progress.pack(fill="x", pady=(0, SPACING["xs"]))
         self.progress.pack_forget()
 
     def _build_kpis(self) -> None:
         kpi_row = ttk.Frame(self, style="TFrame")
-        kpi_row.pack(fill="x", pady=(0, SPACING["m"]))
+        kpi_row.pack(fill="x", pady=(0, SPACING["s"]))
         for col_idx in range(4):
             kpi_row.columnconfigure(col_idx, weight=1, uniform="dl_kpi")
 
-        self.kpi_snapshots = KPICard(kpi_row, "Registered Snapshots", icon="⛁", tone="info")
+        self.kpi_snapshots = KPICard(
+            kpi_row, "Registered Snapshots", icon="⛁", tone="info", compact=True
+        )
         self.kpi_snapshots.grid(row=0, column=0, sticky="nsew", padx=(0, SPACING["s"]))
 
-        self.kpi_reference = KPICard(kpi_row, "Largest Snapshot", icon="◈", tone="neutral")
+        self.kpi_reference = KPICard(
+            kpi_row, "Development Reference", icon="◈", tone="neutral", compact=True
+        )
         self.kpi_reference.grid(row=0, column=1, sticky="nsew", padx=SPACING["xs"])
 
-        self.kpi_sessions = KPICard(kpi_row, "Collection Activity", icon="◫", tone="neutral")
-        self.kpi_sessions.grid(row=0, column=2, sticky="nsew", padx=SPACING["xs"])
+        self.kpi_r2 = KPICard(
+            kpi_row, "Fresh R2 Registered", icon="✦", tone="neutral", compact=True
+        )
+        self.kpi_r2.grid(row=0, column=2, sticky="nsew", padx=SPACING["xs"])
 
-        self.kpi_reservations = KPICard(kpi_row, "Reservation Policy", icon="▣", tone="success")
-        self.kpi_reservations.grid(row=0, column=3, sticky="nsew", padx=(SPACING["s"], 0))
+        self.kpi_sessions = KPICard(
+            kpi_row, "Collection Records", icon="◫", tone="neutral", compact=True
+        )
+        self.kpi_sessions.grid(row=0, column=3, sticky="nsew", padx=(SPACING["s"], 0))
 
     def _build_sections(self) -> None:
         self.section_notebook = ttk.Notebook(self)
         self.section_notebook.pack(fill="both", expand=True)
 
-        self.datasets_tab = ttk.Frame(self.section_notebook, style="TFrame", padding=SPACING["m"])
-        self.sessions_tab = ttk.Frame(self.section_notebook, style="TFrame", padding=SPACING["m"])
+        self.datasets_tab = ttk.Frame(self.section_notebook, style="TFrame", padding=SPACING["s"])
+        self.sessions_tab = ttk.Frame(self.section_notebook, style="TFrame", padding=SPACING["s"])
         self.reservations_tab = ttk.Frame(
-            self.section_notebook, style="TFrame", padding=SPACING["m"]
+            self.section_notebook, style="TFrame", padding=SPACING["s"]
         )
 
         self.section_notebook.add(self.datasets_tab, text="Research Datasets")
@@ -262,38 +401,45 @@ class DataLibraryPanel(ttk.Frame):
         self._build_reservations_tab()
 
     def _build_datasets_tab(self) -> None:
-        self.datasets_tab.columnconfigure(0, weight=1)
-        self.datasets_tab.rowconfigure(0, weight=3)
-        self.datasets_tab.rowconfigure(1, weight=2)
+        pane = ttk.PanedWindow(self.datasets_tab, orient="vertical")
+        pane.pack(fill="both", expand=True)
 
+        top_wrap = ttk.Frame(pane, style="TFrame")
         self.datasets_table = DataTable(
-            self.datasets_tab,
+            top_wrap,
             columns=[
                 ("name", "Dataset", 220),
                 ("asset", "Asset", 68),
                 ("tf", "TF", 48),
-                ("date_range", "Date Range (UTC)", 175),
-                ("retained", "Candles", 80),
-                ("provenance", "Provenance", 130),
-                ("integrity", "Integrity", 110),
-                ("purpose", "Purpose", 95),
-                ("protection", "Protection", 125),
+                ("date_range", "Date Range (UTC)", 245),
+                ("retained", "Candles", 85),
+                ("provenance", "Provenance", 155),
+                ("integrity", "Integrity", 115),
+                ("purpose", "Purpose", 115),
+                ("protection", "Protection", 160),
             ],
             searchable=True,
+            search_label="Search:",
+            filter_column="purpose",
+            filter_label="Purpose:",
+            show_count=True,
+            row_height=24,
+            horizontal_scroll=True,
             empty_title="No registered research snapshots found",
             empty_hint="Register a snapshot from Historical Backfill or Model Laboratory, then click Refresh Library.",
             on_select=self._on_dataset_selected,
         )
-        self.datasets_table.grid(row=0, column=0, sticky="nsew", pady=(0, SPACING["m"]))
+        self.datasets_table.pack(fill="both", expand=True)
+        pane.add(top_wrap, weight=3)
 
-        detail_card = CardFrame(self.datasets_tab, padding=SPACING["card"])
-        detail_card.grid(row=1, column=0, sticky="nsew")
+        detail_card = CardFrame(pane, padding=SPACING["m"])
+        pane.add(detail_card, weight=2)
         body = detail_card.body
 
         hdr = ttk.Frame(body, style="Surface.TFrame")
         hdr.pack(fill="x", pady=(0, SPACING["s"]))
         self.ds_detail_title = ttk.Label(
-            hdr, text="Select a research snapshot to inspect", style="Heading.TLabel"
+            hdr, text="Select a research snapshot", style="Heading.TLabel"
         )
         self.ds_detail_title.pack(side="left")
 
@@ -322,7 +468,7 @@ class DataLibraryPanel(ttk.Frame):
         self.btn_open_folder.pack(side="left", padx=(0, SPACING["xs"]))
         self.btn_view_manifest = ttk.Button(
             btn_bar,
-            text="View Advanced Manifest",
+            text="Advanced Details",
             command=self._open_advanced_manifest_modal,
             state="disabled",
         )
@@ -335,7 +481,8 @@ class DataLibraryPanel(ttk.Frame):
         )
         self.ds_empty.pack(fill="both", expand=True)
 
-        self.ds_detail_grid = ttk.Frame(body, style="Surface.TFrame")
+        self.ds_scroll = _ScrollableBody(body)
+        self.ds_detail_grid = self.ds_scroll.inner
         self.ds_detail_grid.columnconfigure(0, weight=1)
         self.ds_detail_grid.columnconfigure(1, weight=1)
         self.ds_detail_grid.columnconfigure(2, weight=1)
@@ -359,8 +506,18 @@ class DataLibraryPanel(ttk.Frame):
             cell = ttk.Frame(self.ds_detail_grid, style="Surface.TFrame")
             cell.grid(row=r, column=c, sticky="nw", padx=(0, SPACING["m"]), pady=(0, SPACING["s"]))
             ttk.Label(cell, text=title, style="CardTitle.TLabel").pack(anchor="w")
-            val_lbl = ttk.Label(cell, text="—", style="Surface.TLabel", wraplength=340)
-            val_lbl.pack(anchor="w")
+            if key == "snapshot_id":
+                id_row = ttk.Frame(cell, style="Surface.TFrame")
+                id_row.pack(anchor="w", fill="x")
+                val_lbl = ttk.Label(id_row, text="—", style="Surface.TLabel", wraplength=280)
+                val_lbl.pack(side="left", anchor="w")
+                self.btn_copy_snapshot_id = ttk.Button(
+                    id_row, text="Copy", width=6, command=self._copy_selected_snapshot_id
+                )
+                self.btn_copy_snapshot_id.pack(side="left", padx=(SPACING["xs"], 0))
+            else:
+                val_lbl = ttk.Label(cell, text="—", style="Surface.TLabel", wraplength=330)
+                val_lbl.pack(anchor="w")
             self._ds_fields[key] = val_lbl
 
         part_box = ttk.Frame(self.ds_detail_grid, style="Elevated.TFrame", padding=SPACING["s"])
@@ -372,43 +529,50 @@ class DataLibraryPanel(ttk.Frame):
             part_box,
             text="No partition registered for this dataset.",
             style="Elevated.TLabel",
-            wraplength=980,
+            wraplength=960,
         )
         self.ds_partition_label.pack(anchor="w", pady=(2, 0))
 
     def _build_sessions_tab(self) -> None:
-        self.sessions_tab.columnconfigure(0, weight=1)
-        self.sessions_tab.rowconfigure(0, weight=3)
-        self.sessions_tab.rowconfigure(1, weight=2)
+        pane = ttk.PanedWindow(self.sessions_tab, orient="vertical")
+        pane.pack(fill="both", expand=True)
 
+        top_wrap = ttk.Frame(pane, style="TFrame")
         self.sessions_table = DataTable(
-            self.sessions_tab,
+            top_wrap,
             columns=[
-                ("session_id", "Session / Job ID", 205),
-                ("collection_type", "Type", 145),
-                ("requested", "Requested", 140),
-                ("actual_range", "Actual Range", 160),
-                ("retained", "Retained", 75),
-                ("eligible", "Research Eligible", 130),
-                ("integrity", "Integrity", 95),
-                ("missing", "Gaps", 60),
-                ("termination", "Termination / Status", 150),
+                ("session_id", "Session / Job ID", 225),
+                ("collection_type", "Type", 150),
+                ("requested", "Requested", 225),
+                ("actual_range", "Actual Collected Range", 225),
+                ("retained", "Retained", 85),
+                ("eligible", "Research Eligible", 185),
+                ("integrity", "Integrity", 150),
+                ("missing", "Gaps", 70),
+                ("termination", "Termination / Status", 165),
             ],
             searchable=True,
+            search_label="Search:",
+            filter_column="collection_type",
+            filter_label="Type:",
+            show_count=True,
+            row_height=24,
+            horizontal_scroll=True,
             empty_title="No collection jobs or observation sessions found",
             empty_hint="Historical backfill jobs and continuous observation sessions will appear here when created.",
             on_select=self._on_session_selected,
         )
-        self.sessions_table.grid(row=0, column=0, sticky="nsew", pady=(0, SPACING["m"]))
+        self.sessions_table.pack(fill="both", expand=True)
+        pane.add(top_wrap, weight=3)
 
-        detail_card = CardFrame(self.sessions_tab, padding=SPACING["card"])
-        detail_card.grid(row=1, column=0, sticky="nsew")
+        detail_card = CardFrame(pane, padding=SPACING["m"])
+        pane.add(detail_card, weight=2)
         body = detail_card.body
 
         hdr = ttk.Frame(body, style="Surface.TFrame")
         hdr.pack(fill="x", pady=(0, SPACING["s"]))
         self.sess_detail_title = ttk.Label(
-            hdr, text="Select a collection job or observation session", style="Heading.TLabel"
+            hdr, text="Select a collection session", style="Heading.TLabel"
         )
         self.sess_detail_title.pack(side="left")
 
@@ -427,7 +591,8 @@ class DataLibraryPanel(ttk.Frame):
         )
         self.sess_empty.pack(fill="both", expand=True)
 
-        self.sess_detail_grid = ttk.Frame(body, style="Surface.TFrame")
+        self.sess_scroll = _ScrollableBody(body)
+        self.sess_detail_grid = self.sess_scroll.inner
         self.sess_detail_grid.columnconfigure(0, weight=1)
         self.sess_detail_grid.columnconfigure(1, weight=1)
         self.sess_detail_grid.columnconfigure(2, weight=1)
@@ -442,48 +607,69 @@ class DataLibraryPanel(ttk.Frame):
             ("eligible", "Research Eligibility", 1, 2),
             ("integrity", "Integrity & Receipts", 2, 0),
             ("wallet", "Wallet Classification", 2, 1),
-            ("termination", "Termination / Failure Detail", 2, 2),
+            ("termination", "Termination / Progress Detail", 2, 2),
         ]
         for key, title, r, c in sess_specs:
             cell = ttk.Frame(self.sess_detail_grid, style="Surface.TFrame")
             cell.grid(row=r, column=c, sticky="nw", padx=(0, SPACING["m"]), pady=(0, SPACING["s"]))
             ttk.Label(cell, text=title, style="CardTitle.TLabel").pack(anchor="w")
-            val_lbl = ttk.Label(cell, text="—", style="Surface.TLabel", wraplength=340)
+            val_lbl = ttk.Label(cell, text="—", style="Surface.TLabel", wraplength=330)
             val_lbl.pack(anchor="w")
             self._sess_fields[key] = val_lbl
 
     def _build_reservations_tab(self) -> None:
-        self.reservations_tab.columnconfigure(0, weight=1)
-        self.reservations_tab.rowconfigure(0, weight=2)
-        self.reservations_tab.rowconfigure(1, weight=1)
+        pane = ttk.PanedWindow(self.reservations_tab, orient="vertical")
+        pane.pack(fill="both", expand=True)
 
+        top_wrap = ttk.Frame(pane, style="TFrame")
         self.reservations_table = DataTable(
-            self.reservations_tab,
+            top_wrap,
             columns=[
-                ("id", "Interval", 110),
-                ("purpose", "Intended Purpose", 135),
-                ("start_utc", "Start (UTC)", 185),
-                ("end_utc", "End (UTC)", 185),
-                ("protection", "Actual Protection Status", 210),
-                ("notes", "Notes", 300),
+                ("id", "Interval", 140),
+                ("purpose", "Intended Purpose", 130),
+                ("start_utc", "Start (UTC)", 165),
+                ("end_utc", "End (UTC)", 165),
+                ("protection", "Guard Status", 215),
+                ("notes", "Notes", 320),
             ],
             searchable=False,
+            show_count=False,
+            row_height=24,
+            height=5,
+            horizontal_scroll=True,
             empty_title="Reservation metadata unavailable",
             empty_hint="Expected persisted reservation file in data/research_partitions/.",
+            on_select=self._on_reservation_selected,
         )
-        self.reservations_table.grid(row=0, column=0, sticky="nsew", pady=(0, SPACING["m"]))
+        self.reservations_table.pack(fill="both", expand=True)
+        pane.add(top_wrap, weight=1)
 
-        info_card = CardFrame(self.reservations_tab, padding=SPACING["card"])
-        info_card.grid(row=1, column=0, sticky="nsew")
-        body = info_card.body
+        info_card = CardFrame(pane, padding=SPACING["m"])
+        pane.add(info_card, weight=2)
+        scroll = _ScrollableBody(info_card.body)
+        scroll.pack(fill="both", expand=True)
+        body = scroll.inner
+
+        ttk.Label(body, text="Selected Interval Details", style="Heading.TLabel").pack(
+            anchor="w", pady=(0, SPACING["xs"])
+        )
+        self.res_selected_label = ttk.Label(
+            body,
+            text="Select a reservation or uncovered interval above to read full notes.",
+            style="Surface.TLabel",
+            wraplength=960,
+            justify="left",
+        )
+        self.res_selected_label.pack(anchor="w", pady=(0, SPACING["m"]))
+
         ttk.Label(
-            body, text="Reservation Governance & Protection Enforcement", style="Heading.TLabel"
+            body, text="Reservation Guard Scope (Backend Paths)", style="Heading.TLabel"
         ).pack(anchor="w", pady=(0, SPACING["xs"]))
         self.res_summary_label = ttk.Label(
             body,
             text="Loading reservation metadata...",
             style="SurfaceSecondary.TLabel",
-            wraplength=980,
+            wraplength=960,
             justify="left",
         )
         self.res_summary_label.pack(anchor="w")
@@ -495,7 +681,7 @@ class DataLibraryPanel(ttk.Frame):
         if self._refresh_future is not None and not self._refresh_future.done():
             return
         self.status_chip.set("Refreshing...", state="info")
-        self.progress.pack(fill="x", pady=(0, SPACING["s"]))
+        self.progress.pack(fill="x", pady=(0, SPACING["xs"]))
         self.progress.set("Scanning snapshots, collection sessions, and reservations...", None)
         self.btn_refresh.state(["disabled"])
 
@@ -553,6 +739,7 @@ class DataLibraryPanel(ttk.Frame):
         self._snapshots_by_id = {s.manifest.snapshot_id: s for s in self._snapshots}
         self._partitions_by_snapshot = dict(payload.get("partitions_by_snapshot", {}))
         self._hist_jobs_by_id = {j.job_id: j for j in payload.get("hist_jobs", [])}
+        self._hist_meta_by_id = dict(payload.get("hist_meta", {}))
         self._obs_sessions_by_id = {
             str(s.get("session_id", "")): s
             for s in payload.get("obs_sessions", [])
@@ -578,33 +765,56 @@ class DataLibraryPanel(ttk.Frame):
             note="Distinct manifests (not summed)",
             tone="info" if snap_count > 0 else "neutral",
         )
-        if self._snapshots:
-            largest = max(self._snapshots, key=lambda s: s.manifest.total_candles_retained)
+
+        # Designated development reference (never equate largest snapshot with recommended)
+        dev_ref = next(
+            (s for s in self._snapshots if "dev_filtered" in s.manifest.snapshot_id),
+            None,
+        )
+        if dev_ref is not None:
             self.kpi_reference.set(
-                value=f"{largest.manifest.total_candles_retained:,}",
-                note=largest.manifest.snapshot_id,
-                tone="neutral",
+                value=f"{dev_ref.manifest.total_candles_retained:,}",
+                note=dev_ref.manifest.snapshot_id,
+                tone="info",
             )
         else:
-            self.kpi_reference.set(value="0", note="No snapshots registered", tone="neutral")
+            self.kpi_reference.set(
+                value="Not Designated",
+                note="No filtered dev reference found",
+                tone="neutral",
+            )
+
+        # Fresh R2 registered snapshots (never double-count overlapping snapshots)
+        r2_only: list[ResearchDatasetSnapshot] = []
+        for s in self._snapshots:
+            m = s.manifest
+            _, _, _, overlaps = _classify_reservation(
+                self._reservations, self._reservation_err, m.from_ts, m.to_ts, m.snapshot_id
+            )
+            if overlaps == ["R2"]:
+                r2_only.append(s)
+        if len(r2_only) == 1:
+            self.kpi_r2.set(
+                value=f"{r2_only[0].manifest.total_candles_retained:,}",
+                note="1 R2 snapshot (insufficient < 20k)"
+                if r2_only[0].manifest.total_candles_retained < 20000
+                else "1 R2 snapshot",
+                tone="warning" if r2_only[0].manifest.total_candles_retained < 20000 else "success",
+            )
+        elif len(r2_only) > 1:
+            self.kpi_r2.set(
+                value=f"{len(r2_only)} snapshots",
+                note="Overlapping R2 snapshots not summed",
+                tone="info",
+            )
+        else:
+            self.kpi_r2.set(value="0", note="No R2-only snapshot registered", tone="neutral")
 
         self.kpi_sessions.set(
             value=f"{len(self._hist_jobs_by_id) + len(self._obs_sessions_by_id)}",
             note=f"{len(self._hist_jobs_by_id)} historical · {len(self._obs_sessions_by_id)} observation",
             tone="neutral",
         )
-        if self._reservations is not None:
-            self.kpi_reservations.set(
-                value="Enforced",
-                note="R1/R2 Dev · R3 Confirmatory Blocked",
-                tone="success",
-            )
-        else:
-            self.kpi_reservations.set(
-                value="Unavailable",
-                note=self._reservation_err or "Reservation metadata missing",
-                tone="warning",
-            )
 
     def _render_datasets_table(self) -> None:
         rows: list[dict[str, Any]] = []
@@ -615,7 +825,7 @@ class DataLibraryPanel(ttk.Frame):
                 if m.candle_size_seconds % 60 == 0
                 else f"{m.candle_size_seconds}s"
             )
-            purpose, protection, _ = _classify_reservation(
+            purpose, protection, _, _ = _classify_reservation(
                 self._reservations,
                 self._reservation_err,
                 m.from_ts,
@@ -628,7 +838,7 @@ class DataLibraryPanel(ttk.Frame):
                 "name": _human_dataset_name(snap),
                 "asset": m.symbol,
                 "tf": tf_str,
-                "date_range": f"{m.from_utc[:10]} → {m.to_utc[:10]}",
+                "date_range": _format_range(m.from_utc, m.to_utc),
                 "retained": f"{m.total_candles_retained:,}",
                 "_retained_sort": m.total_candles_retained,
                 "provenance": _format_provenance(m.provenance_breakdown, m.total_candles_retained),
@@ -652,22 +862,61 @@ class DataLibraryPanel(ttk.Frame):
     def _render_sessions_table(self) -> None:
         rows: list[dict[str, Any]] = []
         for job in self._hist_jobs_by_id.values():
+            meta = self._hist_meta_by_id.get(job.job_id, {})
+            has_ckpt = bool(meta.get("has_checkpoint", True))
+            actual_from = meta.get("actual_from_ts")
+            actual_to = meta.get("actual_to_ts") or job.last_collected_utc
+
+            if actual_from is not None:
+                actual_range = _format_range(actual_from, actual_to)
+            elif job.last_collected_utc:
+                actual_range = f"Unknown start → {_format_utc(job.last_collected_utc)}"
+            else:
+                actual_range = "Unknown"
+
+            if not has_ckpt:
+                retained_str = "Unknown"
+                retained_sort = -1
+            else:
+                retained_val = int(job.candles_collected_this_session)
+                if retained_val == 0 and meta.get("receipt_candles"):
+                    retained_val = int(meta["receipt_candles"])
+                retained_str = f"{retained_val:,}"
+                retained_sort = retained_val
+
+            # Unresolved open-market gaps (never use missing_intervals_count, which is planned intervals)
+            if job.coverage_classification is not None or job.status.value in (
+                "COMPLETED_VERIFIED",
+                "PARTIALLY_COLLECTED",
+                "COMPLETED_WITH_UNRESOLVED_GAPS",
+            ):
+                gaps_str = str(job.unresolved_open_bars)
+                gaps_sort = int(job.unresolved_open_bars)
+            else:
+                gaps_str = "Unknown"
+                gaps_sort = -1
+
+            if job.status.value == "COMPLETED_VERIFIED":
+                integrity_str = f"Verified ({job.receipt_count} receipts)"
+            elif job.status.value == "PARTIALLY_COLLECTED":
+                integrity_str = f"Partial ({job.receipt_count} receipts)"
+            elif job.receipt_count > 0:
+                integrity_str = f"Unverified ({job.receipt_count} receipts)"
+            else:
+                integrity_str = "Unknown"
+
             rows.append({
                 "session_key": f"hist:{job.job_id}",
                 "session_id": job.job_id,
                 "collection_type": "Historical Backfill",
-                "requested": f"{job.requested_from_utc[:10]} → {job.requested_to_utc[:10]}",
-                "actual_range": (
-                    f"{job.requested_from_utc[:10]} → {(job.last_collected_utc or job.requested_to_utc)[:10]}"
-                ),
-                "retained": f"{job.existing_coverage_candles:,}",
-                "_retained_sort": job.existing_coverage_candles,
-                "eligible": f"{job.existing_coverage_candles:,} (Catalog)"
-                if job.existing_coverage_candles > 0
-                else "0",
-                "integrity": f"{job.receipt_count} receipts",
-                "missing": str(job.missing_intervals_count),
-                "_missing_sort": job.missing_intervals_count,
+                "requested": _format_range(job.requested_from_utc, job.requested_to_utc),
+                "actual_range": actual_range,
+                "retained": retained_str,
+                "_retained_sort": retained_sort,
+                "eligible": "Not Established (Snapshot Req.)",
+                "integrity": integrity_str,
+                "missing": gaps_str,
+                "_missing_sort": gaps_sort,
                 "termination": job.status.value,
                 "_search_blob": f"{job.job_id} {job.symbol} {job.status.value}",
             })
@@ -676,12 +925,24 @@ class DataLibraryPanel(ttk.Frame):
             sid = str(sess.get("session_id", ""))
             req_min = sess.get("requested_minutes")
             req_str = f"{req_min} min" if req_min is not None else "Until Stopped"
-            start_utc = str(sess.get("started_at_utc") or "")[:16]
-            end_utc = str(sess.get("ended_at_utc") or "")[:16]
-            actual_str = f"{start_utc} → {end_utc}" if start_utc and end_utc else (start_utc or "—")
-            valid_c = int(sess.get("valid_candles", 0) or 0)
-            missing_list = sess.get("missing_boundaries") or []
-            missing_cnt = len(missing_list) if isinstance(missing_list, list) else 0
+            actual_str = _format_range(sess.get("started_at_utc"), sess.get("ended_at_utc"))
+            valid_raw = sess.get("valid_candles")
+            if valid_raw is None:
+                retained_str = "Unknown"
+                retained_sort = -1
+            else:
+                valid_c = int(valid_raw)
+                retained_str = f"{valid_c:,}"
+                retained_sort = valid_c
+
+            missing_list = sess.get("missing_boundaries")
+            if isinstance(missing_list, list):
+                missing_str = str(len(missing_list))
+                missing_sort = len(missing_list)
+            else:
+                missing_str = "Unknown"
+                missing_sort = -1
+
             wallet_cls = str(sess.get("wallet_classification") or "UNKNOWN")
             term = str(sess.get("termination_reason") or "UNKNOWN")
             rows.append({
@@ -690,12 +951,12 @@ class DataLibraryPanel(ttk.Frame):
                 "collection_type": "Continuous Observation",
                 "requested": req_str,
                 "actual_range": actual_str,
-                "retained": f"{valid_c:,}",
-                "_retained_sort": valid_c,
+                "retained": retained_str,
+                "_retained_sort": retained_sort,
                 "eligible": "Not Established (Live)",
-                "integrity": str(sess.get("integrity") or "UNKNOWN"),
-                "missing": str(missing_cnt),
-                "_missing_sort": missing_cnt,
+                "integrity": str(sess.get("integrity") or "Unknown"),
+                "missing": missing_str,
+                "_missing_sort": missing_sort,
                 "termination": term,
                 "_search_blob": f"{sid} {wallet_cls} {term}",
             })
@@ -711,12 +972,14 @@ class DataLibraryPanel(ttk.Frame):
         self._show_session_empty()
 
     def _render_reservations_table(self) -> None:
+        self._reservation_rows_by_id.clear()
         if self._reservations is None:
             self.reservations_table.set_rows([])
+            self.res_selected_label.configure(text="No reservation interval selected.")
             self.res_summary_label.configure(
                 text=(
                     f"Reservation metadata unavailable: {self._reservation_err or 'missing file'}.\n"
-                    "Development operations fail closed when the reservation file is missing or corrupt."
+                    "Development operations fail closed in guarded services when the reservation file is missing or corrupt."
                 )
             )
             return
@@ -724,41 +987,54 @@ class DataLibraryPanel(ttk.Frame):
         rows: list[dict[str, Any]] = []
         for r in self._reservations.reservations:
             if r.purpose == "CONFIRMATORY":
-                prot = "ENFORCED (Blocked for Development)"
+                prot = "Blocked in Dev Guards"
             else:
-                prot = "Development Allowed (Audited)"
-            rows.append({
+                prot = "Allowed in Dev Guards"
+            row = {
                 "id": r.id,
                 "purpose": r.purpose,
-                "start_utc": r.start.isoformat(),
-                "end_utc": r.end.isoformat(),
+                "start_utc": _format_utc(r.start.isoformat()),
+                "end_utc": _format_utc(r.end.isoformat()),
                 "protection": prot,
                 "notes": r.description,
-            })
+                "_raw_start": r.start.isoformat(),
+                "_raw_end": r.end.isoformat(),
+            }
+            rows.append(row)
+            self._reservation_rows_by_id[r.id] = row
+
         for gap in self._reservations.uncovered_intervals:
-            bars = gap.get("m1_bar_count", "?")
-            rows.append({
+            bars = gap.get("m1_bar_count", "Unknown")
+            row = {
                 "id": "UNCOVERED (Nov 30)",
                 "purpose": "EXCLUDED GAP",
-                "start_utc": str(gap.get("start_utc", "")),
-                "end_utc": str(gap.get("end_utc", "")),
-                "protection": f"Explicitly Uncovered ({bars} M1 bars)",
+                "start_utc": _format_utc(gap.get("start_utc")),
+                "end_utc": _format_utc(gap.get("end_utc")),
+                "protection": f"Uncovered ({bars} M1 bars)",
                 "notes": str(gap.get("note", "")),
-            })
+                "_raw_start": str(gap.get("start_utc", "")),
+                "_raw_end": str(gap.get("end_utc", "")),
+            }
+            rows.append(row)
+            self._reservation_rows_by_id["UNCOVERED (Nov 30)"] = row
+
         self.reservations_table.set_rows(rows)
+        if rows:
+            self.reservations_table.select_row("id", rows[0]["id"])
         rules = " · ".join(self._reservations.document.get("isolation_rules", []))
         self.res_summary_label.configure(
             text=(
-                "Backend guards active in ResearchDatasetManager, ExperimentRunner, "
-                "ExperimentMatrixRunner, Phase45Runner, and freeze_and_evaluate_candidate.\n"
-                f"Confirmatory R3 candle outcomes are never opened here. {rules}"
+                "Service-boundary guards are implemented in ResearchDatasetManager.prepare_dataset, "
+                "ExperimentRunner, ExperimentMatrixRunner, Phase45Runner, and freeze_and_evaluate_candidate. "
+                "Confirmatory R3 candle outcomes are never opened here.\n"
+                f"Documented rules: {rules}"
             )
         )
 
     # --- Selection Handlers ------------------------------------------------
     def _show_dataset_empty(self) -> None:
-        self.ds_detail_title.configure(text="Select a research snapshot to inspect")
-        self.ds_detail_grid.pack_forget()
+        self.ds_detail_title.configure(text="Select a research snapshot")
+        self.ds_scroll.pack_forget()
         self.ds_empty.pack(fill="both", expand=True)
         for btn in (
             self.btn_verify_integrity,
@@ -778,7 +1054,7 @@ class DataLibraryPanel(ttk.Frame):
         m = snap.manifest
 
         self.ds_empty.pack_forget()
-        self.ds_detail_grid.pack(fill="both", expand=True)
+        self.ds_scroll.pack(fill="both", expand=True)
         for btn in (
             self.btn_verify_integrity,
             self.btn_open_ai,
@@ -787,9 +1063,9 @@ class DataLibraryPanel(ttk.Frame):
         ):
             btn.state(["!disabled"])
 
-        self.ds_detail_title.configure(text=f"{_human_dataset_name(snap)}  —  {m.snapshot_id}")
+        self.ds_detail_title.configure(text=_human_dataset_name(snap))
         tf_str = f"{m.candle_size_seconds}s (M{m.candle_size_seconds // 60})"
-        _, _, dev_detail = _classify_reservation(
+        _, _, dev_detail, _ = _classify_reservation(
             self._reservations, self._reservation_err, m.from_ts, m.to_ts, m.snapshot_id
         )
         sufficiency = (
@@ -801,8 +1077,8 @@ class DataLibraryPanel(ttk.Frame):
 
         self._ds_fields["snapshot_id"].configure(text=m.snapshot_id)
         self._ds_fields["asset_tf"].configure(text=f"{m.symbol} / {tf_str}")
-        self._ds_fields["created_at"].configure(text=m.created_at_utc)
-        self._ds_fields["date_range"].configure(text=f"{m.from_utc}\n→ {m.to_utc}")
+        self._ds_fields["created_at"].configure(text=_format_utc(m.created_at_utc))
+        self._ds_fields["date_range"].configure(text=_format_range(m.from_utc, m.to_utc))
         self._ds_fields["counts"].configure(
             text=f"{m.total_candles_discovered:,} discovered / {m.total_candles_retained:,} retained"
         )
@@ -812,7 +1088,9 @@ class DataLibraryPanel(ttk.Frame):
         self._ds_fields["gaps"].configure(
             text=f"{m.unscheduled_gaps_count:,} unscheduled gaps / {m.scheduled_closures_count:,} closures"
         )
-        self._ds_fields["provenance"].configure(text=str(m.provenance_breakdown))
+        self._ds_fields["provenance"].configure(
+            text=_format_provenance_lines(m.provenance_breakdown)
+        )
         self._ds_fields["sources"].configure(text=f"{len(m.source_files)} contributing source(s)")
         self._ds_fields["integrity"].configure(text=integrity_status)
         self._ds_fields["sufficiency"].configure(text=sufficiency)
@@ -837,8 +1115,8 @@ class DataLibraryPanel(ttk.Frame):
             self.ds_partition_label.configure(text="No partition registered for this dataset.")
 
     def _show_session_empty(self) -> None:
-        self.sess_detail_title.configure(text="Select a collection job or observation session")
-        self.sess_detail_grid.pack_forget()
+        self.sess_detail_title.configure(text="Select a collection session")
+        self.sess_scroll.pack_forget()
         self.sess_empty.pack(fill="both", expand=True)
         self.btn_open_collection_center.state(["disabled"])
 
@@ -846,7 +1124,7 @@ class DataLibraryPanel(ttk.Frame):
         key = str(row.get("session_key", ""))
         self._selected_session_key = key
         self.sess_empty.pack_forget()
-        self.sess_detail_grid.pack(fill="both", expand=True)
+        self.sess_scroll.pack(fill="both", expand=True)
 
         if key.startswith("hist:"):
             job_id = key.removeprefix("hist:")
@@ -854,33 +1132,44 @@ class DataLibraryPanel(ttk.Frame):
             if job is None:
                 self._show_session_empty()
                 return
-            self.sess_detail_title.configure(text=f"Historical Backfill Job — {job.job_id}")
+            meta = self._hist_meta_by_id.get(job_id, {})
+            self.sess_detail_title.configure(text=f"Historical Backfill · {job.symbol}")
             self.btn_open_collection_center.state(["!disabled"])
             self._sess_fields["id"].configure(text=job.job_id)
             self._sess_fields["type"].configure(text=f"Historical Backfill ({job.symbol})")
             self._sess_fields["requested"].configure(
-                text=f"{job.requested_from_utc}\n→ {job.requested_to_utc}"
+                text=_format_range(job.requested_from_utc, job.requested_to_utc)
             )
-            self._sess_fields["actual"].configure(
-                text=f"Cursor: {job.collection_cursor_utc or job.last_collected_utc or '—'}"
-            )
+            self._sess_fields["actual"].configure(text=str(row.get("actual_range", "Unknown")))
             self._sess_fields["retained"].configure(
                 text=(
-                    f"{job.existing_coverage_candles:,} existing / "
-                    f"{job.candles_collected_this_session:,} session / "
-                    f"{job.duplicates_detected:,} dup"
+                    f"{row.get('retained', 'Unknown')} retained / "
+                    f"{job.duplicates_detected:,} dup / "
+                    f"{job.conflicts_quarantined:,} conflicts"
                 )
             )
             self._sess_fields["eligible"].configure(
-                text=f"{job.existing_coverage_candles:,} catalog-backed (snapshot required for ML)"
+                text=(
+                    "Not established per job — research eligibility is established only after "
+                    "registering an immutable ResearchDatasetSnapshot."
+                )
             )
             self._sess_fields["integrity"].configure(
-                text=f"{job.receipt_count} receipt(s) · {job.verified_interval_percent:.1f}% verified"
+                text=(
+                    f"{row.get('integrity', 'Unknown')} · "
+                    f"{job.completed_intervals_count}/{job.total_intervals_count} intervals completed · "
+                    f"Unresolved open gaps: {row.get('missing', 'Unknown')}"
+                )
             )
             self._sess_fields["wallet"].configure(text="Historical Catalog Backfill")
             self._sess_fields["termination"].configure(
                 text=f"{job.status.value}"
                 + (f" ({job.failure_reason})" if job.failure_reason else "")
+                + (
+                    f" · {meta.get('receipts_on_disk', job.receipt_count)} receipts on disk"
+                    if meta.get("has_checkpoint")
+                    else ""
+                )
             )
             return
 
@@ -890,7 +1179,9 @@ class DataLibraryPanel(ttk.Frame):
             if sess is None:
                 self._show_session_empty()
                 return
-            self.sess_detail_title.configure(text=f"Continuous Observation Session — {sid}")
+            self.sess_detail_title.configure(
+                text=f"Continuous Observation · {sess.get('symbol', 'EURUSD')}"
+            )
             self.btn_open_collection_center.state(["disabled"])
             req_min = sess.get("requested_minutes")
             req_str = f"{req_min} minutes" if req_min is not None else "Until Stopped"
@@ -900,13 +1191,13 @@ class DataLibraryPanel(ttk.Frame):
             )
             self._sess_fields["requested"].configure(text=req_str)
             self._sess_fields["actual"].configure(
-                text=f"{sess.get('started_at_utc', '—')}\n→ {sess.get('ended_at_utc', '—')}"
+                text=_format_range(sess.get("started_at_utc"), sess.get("ended_at_utc"))
             )
             self._sess_fields["retained"].configure(
                 text=(
-                    f"{sess.get('valid_candles', 0)} valid / "
-                    f"{sess.get('rejected_candles', 0)} rejected / "
-                    f"{sess.get('duplicate_boundaries', 0)} dup"
+                    f"{row.get('retained', 'Unknown')} valid / "
+                    f"{sess.get('rejected_candles', 'Unknown')} rejected / "
+                    f"{sess.get('duplicate_boundaries', 'Unknown')} dup"
                 )
             )
             self._sess_fields["eligible"].configure(
@@ -916,7 +1207,7 @@ class DataLibraryPanel(ttk.Frame):
                 )
             )
             self._sess_fields["integrity"].configure(
-                text=f"{sess.get('integrity', 'UNKNOWN')} ({sess.get('receipts', 0)} receipts)"
+                text=f"{sess.get('integrity', 'Unknown')} ({sess.get('receipts', 'Unknown')} receipts)"
             )
             self._sess_fields["wallet"].configure(
                 text=str(sess.get("wallet_classification") or "UNKNOWN")
@@ -928,7 +1219,27 @@ class DataLibraryPanel(ttk.Frame):
 
         self._show_session_empty()
 
+    def _on_reservation_selected(self, row: dict[str, Any]) -> None:
+        rid = str(row.get("id", ""))
+        full = self._reservation_rows_by_id.get(rid, row)
+        self.res_selected_label.configure(
+            text=(
+                f"{full.get('id', '')} ({full.get('purpose', '')}) — "
+                f"{full.get('start_utc', '')} → {full.get('end_utc', '')}\n"
+                f"Guard Status: {full.get('protection', '')}\n"
+                f"Notes: {full.get('notes', '')}"
+            )
+        )
+
     # --- Actions -----------------------------------------------------------
+    def _copy_selected_snapshot_id(self) -> None:
+        if not self._selected_snapshot_id:
+            return
+        with contextlib.suppress(tk.TclError):
+            self.clipboard_clear()
+            self.clipboard_append(self._selected_snapshot_id)
+            self.status_chip.set("Snapshot ID Copied", state="info")
+
     def _verify_selected_snapshot(self) -> None:
         if self._selected_snapshot_id is None:
             return
@@ -939,7 +1250,7 @@ class DataLibraryPanel(ttk.Frame):
             return
 
         self.status_chip.set("Verifying...", state="info")
-        self.progress.pack(fill="x", pady=(0, SPACING["s"]))
+        self.progress.pack(fill="x", pady=(0, SPACING["xs"]))
         self.progress.set(f"Verifying SHA-256 integrity for {snap.manifest.snapshot_id}...", None)
         self.btn_verify_integrity.state(["disabled"])
 
@@ -1005,9 +1316,9 @@ class DataLibraryPanel(ttk.Frame):
         if snap is None:
             return
 
-        parent_win = getattr(self.dashboard, "window", self)
+        parent_win = getattr(self.dashboard, "window", None) or self
         win = tk.Toplevel(parent_win)
-        win.title(f"Advanced Manifest — {snap.manifest.snapshot_id}")
+        win.title(f"Advanced Details — {snap.manifest.snapshot_id}")
         win.geometry("860x600")
         win.configure(bg=COLORS["bg"])
 

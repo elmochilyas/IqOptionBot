@@ -293,3 +293,125 @@ def test_local_dec1_and_filtered_reference_discoverable_when_present(tk_root: tk
     ref_id = "rds_eurusd_m1_dev_filtered_20261201"
     if ref_id in rows_by_id:
         assert rows_by_id[ref_id]["retained"] == "78,386"
+
+
+def test_historical_job_metrics_gaps_ranges_and_unknown_fallbacks(
+    tmp_path: Path, tk_root: tk.Tk
+) -> None:
+    from iqoption_research.market_data.collection_engine import (
+        CollectionProgress,
+        CollectionStatus,
+    )
+
+    ensure_reservation_file(tmp_path)
+    panel = DataLibraryPanel(tk_root, root=tmp_path)
+
+    verified_job = CollectionProgress(
+        job_id="collect_eurusd_verified_test",
+        symbol="EURUSD",
+        timeframe_seconds=60,
+        status=CollectionStatus.COMPLETED_VERIFIED,
+        requested_from_utc="2026-12-01T00:00:00+00:00",
+        requested_to_utc="2026-12-01T17:59:00+00:00",
+        existing_coverage_candles=0,
+        missing_intervals_count=1,
+        current_interval_index=1,
+        total_intervals_count=1,
+        candles_collected_this_session=1020,
+        duplicates_detected=0,
+        conflicts_quarantined=0,
+        quality_failures=0,
+        last_collected_utc="2026-12-01T16:59:00+00:00",
+        last_receipt_sha256="abc",
+        percent_complete=100.0,
+        receipt_count=3,
+        completed_intervals_count=1,
+        unresolved_open_bars=0,
+        coverage_classification="COMPLETE",
+    )
+    planned_unknown_job = CollectionProgress(
+        job_id="collect_eurusd_unknown_test",
+        symbol="EURUSD",
+        timeframe_seconds=60,
+        status=CollectionStatus.PENDING,
+        requested_from_utc="2026-12-02T00:00:00+00:00",
+        requested_to_utc="2026-12-02T06:00:00+00:00",
+        existing_coverage_candles=0,
+        missing_intervals_count=2,
+        current_interval_index=0,
+        total_intervals_count=2,
+        candles_collected_this_session=0,
+        duplicates_detected=0,
+        conflicts_quarantined=0,
+        quality_failures=0,
+        last_collected_utc=None,
+        last_receipt_sha256=None,
+        percent_complete=0.0,
+        receipt_count=0,
+        completed_intervals_count=0,
+        unresolved_open_bars=0,
+        coverage_classification=None,
+    )
+
+    t_start = int(datetime(2026, 12, 1, 0, 0, tzinfo=UTC).timestamp())
+    t_end = int(datetime(2026, 12, 1, 17, 0, tzinfo=UTC).timestamp())
+    panel._apply_library_state({
+        "snapshots": [],
+        "hist_jobs": [verified_job, planned_unknown_job],
+        "hist_meta": {
+            "collect_eurusd_verified_test": {
+                "has_checkpoint": True,
+                "actual_from_ts": t_start,
+                "actual_to_ts": t_end,
+                "receipt_candles": 1020,
+                "receipts_on_disk": 3,
+            },
+            "collect_eurusd_unknown_test": {
+                "has_checkpoint": False,
+                "actual_from_ts": None,
+                "actual_to_ts": None,
+                "receipt_candles": None,
+            },
+        },
+        "obs_sessions": [],
+        "reservations": None,
+        "reservation_err": None,
+        "partitions_by_snapshot": {},
+    })
+
+    by_id = {r["session_id"]: r for r in panel.sessions_table.rows()}
+
+    v = by_id["collect_eurusd_verified_test"]
+    assert v["retained"] == "1,020"
+    assert v["missing"] == "0"
+    assert v["integrity"] == "Verified (3 receipts)"
+    assert v["eligible"] == "Not Established (Snapshot Req.)"
+    assert v["actual_range"] == "2026-12-01 00:00 UTC → 2026-12-01 17:00 UTC"
+    assert v["requested"] == "2026-12-01 00:00 UTC → 2026-12-01 17:59 UTC"
+
+    u = by_id["collect_eurusd_unknown_test"]
+    assert u["retained"] == "Unknown"
+    assert u["missing"] == "Unknown"
+    assert u["actual_range"] == "Unknown"
+    assert u["integrity"] == "Unknown"
+
+
+def test_local_dec1_and_nov30_historical_jobs_accurate_when_present(tk_root: tk.Tk) -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    if not (repo_root / "data" / "collection_checkpoints").is_dir():
+        pytest.skip("Local data/collection_checkpoints directory not present")
+
+    panel = DataLibraryPanel(tk_root, root=repo_root)
+    by_id = {r["session_id"]: r for r in panel.sessions_table.rows()}
+
+    dec1_job = "collect_eurusd_20261201_175949_792f1197"
+    if dec1_job in by_id:
+        assert by_id[dec1_job]["retained"] == "1,020"
+        assert by_id[dec1_job]["missing"] == "0"
+        assert by_id[dec1_job]["integrity"] == "Verified (3 receipts)"
+
+    nov30_job = "collect_eurusd_20261130_165024_4fedb1f6"
+    if nov30_job in by_id:
+        assert by_id[nov30_job]["retained"] == "11,930"
+        assert by_id[nov30_job]["missing"] == "0"
+        assert by_id[nov30_job]["integrity"] == "Partial (27 receipts)"

@@ -491,6 +491,64 @@ MULTI_ASSET_RESEARCH_ACTIVE_IDS: Final[tuple[int, ...]] = (
 )
 DIAGNOSTIC_PROBE_ACTIVE_IDS: Final[tuple[int, ...]] = (1, 1861, 1862, 1865, 1867)
 DIAGNOSTIC_PROBE_MAX_COUNT: Final[int] = 20
+HIGH_RES_DIAGNOSTIC_ACTIVE_IDS: Final[tuple[int, ...]] = (1, 1861)
+HIGH_RES_DIAGNOSTIC_TIMEFRAMES: Final[tuple[int, ...]] = (1, 5, 10, 15, 30, 60)
+HIGH_RES_DIAGNOSTIC_MAX_COUNT: Final[int] = 20
+
+
+def validate_high_res_diagnostic_frame(
+    frame: dict[str, Any],
+    *,
+    authenticated: bool,
+) -> None:
+    """Strict allowlist for scoped Milestone 5A high-resolution diagnostic probes and live observation.
+
+    Permits only:
+    - get-candles v2.0 for active_id in (1, 1861), size in (1, 5, 10, 15, 30, 60), 1 <= count <= 20
+    - subscribeMessage / unsubscribeMessage for candle-generated on (1, 1861) and (1, 5, 10, 15, 30, 60)
+    Rejects all trading, balance switching, OTC, and bulk requests fail-closed.
+    """
+    validate_outgoing_frame(frame)
+    if not authenticated:
+        raise TradingNotAllowedError("High-res diagnostic requires authenticated read-only session")
+    frame_name = frame.get("name")
+    if frame_name == "sendMessage":
+        msg = frame.get("msg")
+        if (
+            isinstance(msg, dict)
+            and msg.get("name") == MSG_GET_CANDLES
+            and msg.get("version") == "2.0"
+        ):
+            body = msg.get("body")
+            if (
+                isinstance(body, dict)
+                and set(body) == {"active_id", "size", "count", "to"}
+                and all(type(value) is int for value in body.values())
+                and body["active_id"] in HIGH_RES_DIAGNOSTIC_ACTIVE_IDS
+                and body["size"] in HIGH_RES_DIAGNOSTIC_TIMEFRAMES
+                and 1 <= body["count"] <= HIGH_RES_DIAGNOSTIC_MAX_COUNT
+                and body["to"] > 0
+            ):
+                return
+    elif frame_name in (MSG_SUBSCRIBE, MSG_UNSUBSCRIBE):
+        msg = frame.get("msg")
+        params = msg.get("params") if isinstance(msg, dict) else None
+        rf = params.get("routingFilters") if isinstance(params, dict) else None
+        if (
+            isinstance(msg, dict)
+            and msg.get("name") == MSG_CANDLE_GENERATED
+            and isinstance(rf, dict)
+            and set(rf) == {"active_id", "size"}
+            and type(rf["active_id"]) is int
+            and type(rf["size"]) is int
+            and rf["active_id"] in HIGH_RES_DIAGNOSTIC_ACTIVE_IDS
+            and rf["size"] in HIGH_RES_DIAGNOSTIC_TIMEFRAMES
+        ):
+            return
+    raise TradingNotAllowedError(
+        "Frame outside Milestone 5A high-resolution diagnostic scope "
+        f"(active_ids={HIGH_RES_DIAGNOSTIC_ACTIVE_IDS}, sizes={HIGH_RES_DIAGNOSTIC_TIMEFRAMES})"
+    )
 
 
 def validate_diagnostic_candle_probe_frame(

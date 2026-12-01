@@ -1254,7 +1254,13 @@ class CollectionCenterPanel:
 
         self._next_operation_generation()
         self._cancel_requested = False
+        self.current_job_id = None
         self._set_controls_state("collection")
+        self.lbl_status_badge.config(text="MULTI-ASSET RUNNING...", foreground="#17324d")
+        for attr in ("lbl_job_id", "lbl_candles", "lbl_gaps", "lbl_pages", "lbl_dups"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.config(text="--")
         self._log(f"Starting multi-asset backfill for {', '.join(verified)}...")
 
         def _worker() -> None:
@@ -1281,8 +1287,9 @@ class CollectionCenterPanel:
                         operator_authorized=True,
                         cancel_token=lambda: self._cancel_requested,
                         progress_cb=lambda sym, prog: self._dispatch_to_ui(
-                            lambda: self._log(
-                                f"[{sym}] pages={prog.pages_fetched} retained={prog.total_candles_retained} gaps={prog.gap_count}"
+                            lambda _s=sym, _p=prog: self._log(
+                                f"[{_s}] pages={getattr(_p, 'pages_fetched', 0)} "
+                                f"candles={getattr(_p, 'candles_collected', 0)}"
                             )
                         ),
                     )
@@ -1294,10 +1301,29 @@ class CollectionCenterPanel:
 
                 def _done() -> None:
                     self._set_controls_state("idle")
-                    for r in res.asset_reports:
-                        self._log(
-                            f"[{r.symbol}] {r.status} | retained={r.retained_candles} | gaps={r.gap_count} | snapshot={r.snapshot_id or '--'}"
+                    if res.failed_count > 0:
+                        self.lbl_status_badge.config(
+                            text=f"BATCH PARTIAL/FAILED ({res.failed_count} failed)",
+                            foreground="#a4262c",
                         )
+                    else:
+                        self.lbl_status_badge.config(
+                            text=f"BATCH COMPLETE ({res.completed_count} verified)",
+                            foreground="#1e6b20",
+                        )
+                    for r in res.asset_reports:
+                        gap_txt = str(r.gap_count) if r.gap_count is not None else "N/A"
+                        self._log(
+                            f"[{r.symbol}] {r.status} | retained={r.retained_candles} | "
+                            f"gaps={gap_txt} | snapshot={r.snapshot_id or '--'}"
+                        )
+                        if r.status != "COMPLETED_VERIFIED":
+                            self._log(
+                                f"  [{r.symbol}] stage={r.failed_stage} type={r.exception_type} "
+                                f"job={r.job_id or '--'} reason={r.error}"
+                            )
+                    if res.report_path:
+                        self._log(f"Batch report saved: {res.report_path}")
                     self._refresh_jobs()
 
                 self._dispatch_to_ui(_done)

@@ -692,3 +692,82 @@ def test_options_product_namespaces_pilot_and_cross_asset_compatibility(tmp_path
     fm = compute_cross_asset_features(bundle)
     assert "x_usdjpy_op_ret_1" in fm.cross_feature_names
     assert "x_agg_triangular_div_1" in fm.cross_feature_names
+
+
+def test_end_to_end_options_product_snapshot_registration_and_failure_report(
+    tmp_path: Path,
+) -> None:
+    """Verify full non-synthetic _OP pipeline: collection -> integrity -> discover_sources -> snapshot."""
+    from iqoption_research.market_data.instruments import InstrumentRegistry
+    from iqoption_research.market_data.multi_asset_backfill import (
+        OPTIONS_PRODUCT_RESEARCH_SYMBOLS,
+        PILOT_END_UTC,
+        PILOT_START_UTC,
+    )
+
+    coord = HistoricalCollectionCoordinator(repo_root=tmp_path)
+    ma = MultiAssetBackfillCoordinator(coord)
+    pilot_start = int(datetime.fromisoformat(PILOT_START_UTC).timestamp())
+    pilot_end = int(datetime.fromisoformat(PILOT_END_UTC).timestamp())
+
+    async def _fake_get_candles(
+        symbol: str, size: int, count: int, *, endtime: int | None = None
+    ) -> SimpleNamespace:
+        inst = InstrumentRegistry.get(symbol)
+        end_bound = endtime if endtime is not None else pilot_end
+        start_bound = max(pilot_start, end_bound - count * 60)
+        n_bars = (end_bound - start_bound) // 60
+        candles = _make_candles(
+            inst.symbol, inst.active_id, start_bound, n_bars, seed=inst.active_id
+        )
+        return SimpleNamespace(candle_list=candles, response_evidence={})
+
+    client = SimpleNamespace()
+    client.assert_read_only = lambda: None
+    client.get_candles = AsyncMock(side_effect=_fake_get_candles)
+
+    res = asyncio.run(
+        ma.run_backfill(
+            symbols=OPTIONS_PRODUCT_RESEARCH_SYMBOLS,
+            start_utc=PILOT_START_UTC,
+            end_utc=PILOT_END_UTC,
+            client=client,
+            is_synthetic=False,
+            operator_authorized=True,
+            register_snapshots=True,
+        )
+    )
+    assert res.completed_count == 4
+    assert res.failed_count == 0
+    assert res.report_path is not None and Path(res.report_path).is_file()
+    for rep in res.asset_reports:
+        assert rep.status == "COMPLETED_VERIFIED"
+        assert rep.retained_candles == 120
+        assert rep.gap_count == 0
+        assert rep.verified is True
+        assert rep.snapshot_id is not None
+        assert rep.snapshot_id.startswith(f"rds_{rep.symbol.lower()}_")
+
+    # Failure visibility: pre-verification failure must NOT report gap_count=0
+    bad_client = SimpleNamespace()
+    bad_client.assert_read_only = lambda: None
+    bad_client.get_candles = AsyncMock(side_effect=RuntimeError("simulated_broker_disconnect"))
+    fail_res = asyncio.run(
+        ma.run_backfill(
+            symbols=["EURUSD_OP"],
+            start_utc=PILOT_START_UTC,
+            end_utc=PILOT_END_UTC,
+            client=bad_client,
+            is_synthetic=False,
+            operator_authorized=True,
+            register_snapshots=True,
+        )
+    )
+    assert fail_res.failed_count == 1
+    frep = fail_res.asset_reports[0]
+    assert frep.status == "FAILED"
+    assert frep.failed_stage == "INTEGRITY_VERIFICATION"
+    assert "simulated_broker_disconnect" in (frep.error or "") or "Zero receipts" in (
+        frep.error or ""
+    )
+    assert frep.gap_count is None

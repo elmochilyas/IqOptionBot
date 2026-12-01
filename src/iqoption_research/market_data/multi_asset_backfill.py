@@ -8,8 +8,11 @@ verified assets or fabricating active IDs.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final
 
 from iqoption_research.connectors.iqoption.exceptions import UnsupportedInstrumentError
@@ -19,6 +22,7 @@ from iqoption_research.market_data.collection_engine import (
 )
 from iqoption_research.market_data.instruments import InstrumentRegistry
 
+DEFAULT_BATCH_REPORTS_DIR: Final[Path] = Path("data/collection_reports")
 OPTIONS_PRODUCT_RESEARCH_SYMBOLS: Final[tuple[str, ...]] = (
     "EURUSD_OP",
     "EURGBP_OP",
@@ -44,10 +48,12 @@ class AssetBackfillReport:
     job_id: str | None = None
     product_classification: str = "SPOT"
     retained_candles: int = 0
-    gap_count: int = 0
+    gap_count: int | None = None
     verified: bool = False
     snapshot_id: str | None = None
     identity_limitation: str = IDENTITY_ENVELOPE_LIMITATION
+    failed_stage: str | None = None
+    exception_type: str | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -62,10 +68,15 @@ class MultiAssetBackfillResult:
     end_utc: str
     timeframe_seconds: int
     asset_reports: tuple[AssetBackfillReport, ...] = field(default_factory=tuple)
+    report_path: str | None = None
 
     @property
     def completed_count(self) -> int:
         return sum(1 for r in self.asset_reports if r.status == "COMPLETED_VERIFIED")
+
+    @property
+    def failed_count(self) -> int:
+        return sum(1 for r in self.asset_reports if r.status == "FAILED")
 
     @property
     def blocked_count(self) -> int:
@@ -77,7 +88,9 @@ class MultiAssetBackfillResult:
             "end_utc": self.end_utc,
             "timeframe_seconds": self.timeframe_seconds,
             "completed_count": self.completed_count,
+            "failed_count": self.failed_count,
             "blocked_count": self.blocked_count,
+            "report_path": self.report_path,
             "asset_reports": [r.to_dict() for r in self.asset_reports],
         }
 
@@ -159,6 +172,11 @@ class MultiAssetBackfillCoordinator:
                 continue
 
             job_id: str | None = None
+            stage = "PLANNING"
+            retained = 0
+            gap_count: int | None = None
+            is_verified = False
+            inst = InstrumentRegistry.get(sym)
             try:
                 job_id, _, _ = self.coordinator.plan_collection(
                     symbol=sym,
@@ -170,11 +188,13 @@ class MultiAssetBackfillCoordinator:
                     is_synthetic=is_synthetic,
                 )
 
+                stage = "COLLECTION"
+
                 def _asset_progress(prog: CollectionProgress, _sym: str = sym) -> None:
                     if progress_cb is not None:
                         progress_cb(_sym, prog)
 
-                await self.coordinator.execute_collection(
+                final_prog = await self.coordinator.execute_collection(
                     job_id=job_id,
                     client=client,
                     cancel_token=cancel_token,
@@ -184,19 +204,29 @@ class MultiAssetBackfillCoordinator:
                     account_id=account_id,
                     account_label=account_label,
                 )
+                retained = int(getattr(final_prog, "candles_collected", 0) or 0)
 
+                stage = "INTEGRITY_VERIFICATION"
                 integrity = self.coordinator.verify_job_integrity(job_id)
                 is_verified = bool(integrity.get("verified", False))
-                gap_count = int(integrity.get("unexplained_gaps") or 0)
-                retained = int(integrity.get("unique_candles") or 0)
+                gap_count = int(integrity.get("unexplained_gaps") or 0) if is_verified else None
+                retained = int(
+                    integrity.get("unique_verified_candles")
+                    or integrity.get("unique_candles")
+                    or retained
+                )
+                coll_failure = getattr(final_prog, "failure_reason", None)
 
                 snapshot_id: str | None = None
                 if register_snapshots and is_verified and not is_synthetic:
+                    stage = "SNAPSHOT_REGISTRATION"
                     snap = self.coordinator.create_snapshot_for_job(job_id, integrity=integrity)
                     snapshot_id = snap.manifest.snapshot_id
 
                 status = "COMPLETED_VERIFIED" if is_verified else "FAILED"
-                inst = InstrumentRegistry.get(sym)
+                err_detail = "; ".join(integrity.get("errors", []))
+                if coll_failure and coll_failure not in err_detail:
+                    err_detail = f"{coll_failure}; {err_detail}" if err_detail else str(coll_failure)
                 reports.append(
                     AssetBackfillReport(
                         symbol=sym,
@@ -208,7 +238,8 @@ class MultiAssetBackfillCoordinator:
                         verified=is_verified,
                         snapshot_id=snapshot_id,
                         identity_limitation=IDENTITY_ENVELOPE_LIMITATION,
-                        error=None if is_verified else "; ".join(integrity.get("errors", [])),
+                        failed_stage=None if is_verified else "INTEGRITY_VERIFICATION",
+                        error=None if is_verified else err_detail,
                     )
                 )
             except Exception as exc:  # noqa: BLE001
@@ -217,13 +248,28 @@ class MultiAssetBackfillCoordinator:
                         symbol=sym,
                         status="FAILED",
                         job_id=job_id,
+                        product_classification=inst.product_classification,
+                        retained_candles=retained,
+                        gap_count=gap_count if is_verified else None,
+                        verified=is_verified,
+                        identity_limitation=IDENTITY_ENVELOPE_LIMITATION,
+                        failed_stage=stage,
+                        exception_type=type(exc).__name__,
                         error=str(exc),
                     )
                 )
 
-        return MultiAssetBackfillResult(
+        report_dir = self.coordinator.repo_root / DEFAULT_BATCH_REPORTS_DIR
+        report_dir.mkdir(parents=True, exist_ok=True)
+        report_file = (
+            report_dir / f"multi_asset_batch_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}.json"
+        )
+        result = MultiAssetBackfillResult(
             start_utc=start_utc,
             end_utc=end_utc,
             timeframe_seconds=timeframe_seconds,
             asset_reports=tuple(reports),
+            report_path=str(report_file),
         )
+        report_file.write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")
+        return result

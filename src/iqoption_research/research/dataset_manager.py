@@ -28,13 +28,14 @@ import pyarrow.parquet as pq
 
 from iqoption_research.market_data.catalog import CatalogEntry, DatasetCatalog
 from iqoption_research.market_data.extended_store import inspect_session
+from iqoption_research.market_data.instruments import InstrumentRegistry
 from iqoption_research.market_data.parquet_storage import (
     CANDLE_ARROW_SCHEMA,
     read_candles_parquet,
 )
 from iqoption_research.market_data.sessions import (
-    EURUSD_FOREX_SCHEDULE,
     GapClassification,
+    get_market_schedule,
 )
 from iqoption_research.models.market import Candle
 from iqoption_research.research.prospective import digest
@@ -613,7 +614,13 @@ class ResearchDatasetManager:
                     is_eligible = True
                     reason = None
 
-                    if entry.symbol != "EURUSD" or entry.active_id != 1:
+                    try:
+                        inst = InstrumentRegistry.get(entry.symbol)
+                        symbol_ok = (not inst.is_otc) and (entry.active_id == inst.active_id)
+                    except Exception:  # noqa: BLE001
+                        symbol_ok = False
+
+                    if not symbol_ok:
                         is_eligible = False
                         reason = f"INELIGIBLE_SYMBOL_{entry.symbol}_{entry.active_id}"
                     elif entry.is_otc:
@@ -694,7 +701,16 @@ class ResearchDatasetManager:
                     elif info.get("integrity") not in ("VERIFIED", "VERIFIED_PARTIAL"):
                         is_eligible = False
                         reason = f"INELIGIBLE_INTEGRITY_{info.get('integrity')}"
-                    elif info.get("symbol") != "EURUSD":
+                    elif info.get("symbol"):
+                        try:
+                            inst = InstrumentRegistry.get(str(info.get("symbol")))
+                            if inst.is_otc:
+                                is_eligible = False
+                                reason = "INELIGIBLE_OTC_SUBSTITUTION_FORBIDDEN"
+                        except Exception:  # noqa: BLE001
+                            is_eligible = False
+                            reason = f"INELIGIBLE_SYMBOL_{info.get('symbol')}"
+                    else:
                         is_eligible = False
                         reason = f"INELIGIBLE_SYMBOL_{info.get('symbol')}"
 
@@ -813,10 +829,16 @@ class ResearchDatasetManager:
                         raise DatasetIntegrityError(
                             f"Extended session source {s.source_id} contains zero valid candles"
                         )
-                    if info.get("symbol") != "EURUSD":
-                        sym = info.get("symbol")
+                    sym = str(info.get("symbol") or "")
+                    try:
+                        inst = InstrumentRegistry.get(sym)
+                    except Exception as exc:
                         raise DatasetIntegrityError(
-                            f"Extended session source {s.source_id} symbol {sym!r} != 'EURUSD'"
+                            f"Extended session source {s.source_id} unsupported symbol {sym!r}"
+                        ) from exc
+                    if inst.is_otc:
+                        raise DatasetIntegrityError(
+                            f"Extended session {s.source_id} has is_otc=True (OTC prohibited)"
                         )
                     if info.get("is_otc"):
                         raise DatasetIntegrityError(
@@ -1008,7 +1030,9 @@ class ResearchDatasetManager:
             if diff > 0 and (diff >= 60 or max_gap_minutes > 0):
                 start_dt = datetime.fromtimestamp(curr_to, UTC)
                 end_dt = datetime.fromtimestamp(next_from, UTC)
-                classification = EURUSD_FOREX_SCHEDULE.classify_gap(start_dt, end_dt)
+                classification = get_market_schedule(retained_candles[0].symbol).classify_gap(
+                    start_dt, end_dt
+                )
                 gap_rec = GapRecord(
                     from_ts=curr_to,
                     to_ts=next_from,
@@ -1029,7 +1053,7 @@ class ResearchDatasetManager:
             content_digest = hashlib.sha256(
                 f"{retained_candles[0].from_ts}_{retained_candles[-1].to_ts}_{len(retained_candles)}".encode()
             ).hexdigest()[:12]
-            snapshot_id = f"rds_eurusd_m1_{date_str}_{content_digest}"
+            snapshot_id = f"rds_{retained_candles[0].symbol.lower()}_m1_{date_str}_{content_digest}"
         else:
             if ".." in snapshot_id or "/" in snapshot_id or "\\" in snapshot_id:
                 raise DatasetManagerError(

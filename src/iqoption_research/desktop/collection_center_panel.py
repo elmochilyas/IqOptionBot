@@ -52,6 +52,94 @@ UNVERIFIED_OTC_MESSAGE = (
     "OTC schedule unverified; verified collection/snapshot is disabled for this instrument."
 )
 
+# ``_set_controls_state`` receives a UI state label, which is not always an
+# operation identity. Only a named operation may hold the single operator slot;
+# an idle label must normalize to ``None``. Storing the literal "idle" left a
+# non-None placeholder that every busy guard reported as "(idle) still running",
+# which blocked Depth Probes -> Multi-Asset Backfill and every later action.
+IDLE_STATE_LABELS = frozenset({"", "idle", "none", "null"})
+
+
+class _ResponsiveControlRow(ttk.Frame):
+    """Place operator controls in rows that wrap to the width of their pane.
+
+    The Collection Center left pane is about 40% of a split window, so fixed
+    side-by-side packing clipped the longer controls (Run Multi-Asset Backfill,
+    5s Depth Probes, Observe Live Candle Updates) at 1366x768. This row measures
+    each control and starts a new line whenever the next control would not
+    fit, so every essential control stays reachable without resizing a pane.
+    """
+
+    def __init__(self, parent: tk.Misc, *, padx: int = 4, pady: int = 2) -> None:
+        super().__init__(parent)
+        self._items: list[tk.Widget] = []
+        self._padx = padx
+        self._pady = pady
+        self._available = 0
+        self._laid_out: tuple[int, tuple[int, ...]] | None = None
+        # The row must never request the unwrapped single-line width: a wide
+        # request would freeze the grid column and let the canvas clip it. Its
+        # size is therefore managed explicitly from the arranged rows.
+        self.grid_propagate(False)
+        self.configure(width=1, height=1)
+        self.bind("<Configure>", self._on_configure, add="+")
+
+    def add(self, widget: tk.Widget) -> tk.Widget:
+        """Register a control and place it at the current pane width."""
+        self._items.append(widget)
+        self._arrange(self._available)
+        return widget
+
+    def _on_configure(self, event: Any) -> None:
+        self._available = int(event.width)
+        self._arrange(self._available)
+
+    def _arrange(self, available: int) -> None:
+        if not self._items:
+            return
+        widths = [max(widget.winfo_reqwidth(), 1) for widget in self._items]
+        heights = [max(widget.winfo_reqheight(), 1) for widget in self._items]
+        # A brand-new row has no allocated width yet. Laying out one control per
+        # line keeps the row from ever requesting the unwrapped single-line
+        # width that a narrow pane used to clip.
+        if available <= 1:
+            available = max(widths) + 2 * self._padx
+        rows: list[list[int]] = []
+        row: list[int] = []
+        used = 0
+        for index, width in enumerate(widths):
+            span = width + 2 * self._padx
+            if row and used + span > available:
+                rows.append(row)
+                row = []
+                used = 0
+            row.append(index)
+            used += span
+        if row:
+            rows.append(row)
+        signature = (available, tuple(len(entry) for entry in rows))
+        if signature == self._laid_out:
+            return
+        self._laid_out = signature
+        # Controls are positioned explicitly so a wide control on one line can
+        # never widen a shared grid column and push a later line off the pane.
+        y = 0
+        for entries in rows:
+            line_height = max(heights[index] for index in entries)
+            x = 0
+            for index in entries:
+                self._items[index].place(
+                    x=x + self._padx,
+                    y=y + self._pady,
+                    width=widths[index],
+                    height=heights[index],
+                )
+                x += widths[index] + 2 * self._padx
+            y += line_height + 2 * self._pady
+        # The width request stays minimal: the weighted grid column (or pack
+        # fill="x") owns the real width, so the row can always shrink to fit.
+        self.configure(width=1, height=max(y, 1))
+
 
 class CollectionCenterPanel:
     """Dedicated Desktop Collection Center tab inside Research Workstation V2."""
@@ -96,6 +184,9 @@ class CollectionCenterPanel:
         self._plan_request: tuple[str, str, str, int] | None = None
         self._plan_base_job_id: str | None = None
         self._pending_start_after_plan = False
+        # True only while the active operation owns the selected collection job,
+        # so Stop never cancels an unrelated job during a diagnostic probe.
+        self._operation_cancels_job = False
 
         # Main frame
         self.frame = ttk.Frame(notebook, padding=12)
@@ -220,9 +311,54 @@ class CollectionCenterPanel:
             return False
         return True
 
+    def _reject_if_busy(self) -> bool:
+        """True when another operation owns the slot; warns the operator once."""
+        if self._active_operation is None:
+            return False
+        messagebox.showwarning(
+            "Operation in Progress",
+            f"An operation ({self._active_operation}) is currently in progress. Please wait.",
+        )
+        return True
+
+    def _begin_operation(self, operation: str, *, cancel_job_on_stop: bool = False) -> int | None:
+        """Reserve the single operator slot and return its generation token.
+
+        Returns ``None`` while a genuine operation is still running, so callers
+        must not start their worker. Discovery, bounded probes, collection,
+        verification and snapshot registration all own the slot through this one
+        entry point instead of each button managing busy state by itself.
+        """
+        if self._reject_if_busy():
+            return None
+        generation = self._next_operation_generation()
+        self._operation_cancels_job = cancel_job_on_stop
+        self._set_controls_state(operation)
+        return generation
+
+    def _finish_operation(self, generation: int | None = None) -> bool:
+        """Release the slot once, and only for the generation that owns it.
+
+        A completion from a superseded generation must never free the slot of
+        the operation that replaced it, so genuine concurrency stays blocked.
+        """
+        if generation is not None and generation != self._operation_generation:
+            logger.debug(
+                "Ignoring completion of superseded operation generation %s (current %s)",
+                generation,
+                self._operation_generation,
+            )
+            return False
+        self._operation_cancels_job = False
+        self._set_controls_state(None)
+        return True
+
     def _build_config_ui(self, parent: ttk.Frame) -> None:
         cfg_frame = ttk.LabelFrame(parent, text="Collection Parameters", padding=10)
         cfg_frame.pack(fill="x", pady=(0, 8))
+        # Give the control column the leftover width so the responsive rows can
+        # re-wrap instead of letting the canvas clip the long buttons.
+        cfg_frame.columnconfigure(1, weight=1)
 
         # 1. Saved Account Selector
         ttk.Label(cfg_frame, text="Broker Account (Vault):").grid(
@@ -336,139 +472,146 @@ class CollectionCenterPanel:
         ttk.Label(cfg_frame, text="Multi-Asset Batch:").grid(row=9, column=0, sticky="nw", pady=4)
         ma_container = ttk.Frame(cfg_frame)
         ma_container.grid(row=9, column=1, sticky="ew", pady=4, padx=4)
-        ma_frame = ttk.Frame(ma_container)
+        ma_frame = _ResponsiveControlRow(ma_container)
         ma_frame.pack(fill="x")
         self.multi_asset_vars: dict[str, tk.BooleanVar] = {}
         for sym in ("EURUSD", "EURUSD_OP", "GBPUSD_OP", "USDJPY_OP", "EURGBP_OP"):
             var = tk.BooleanVar(value=(sym != "EURUSD"))
             self.multi_asset_vars[sym] = var
-            ttk.Checkbutton(ma_frame, text=sym, variable=var).pack(side="left", padx=(0, 6))
-        ma_presets = ttk.Frame(ma_container)
+            ma_frame.add(ttk.Checkbutton(ma_frame, text=sym, variable=var))
+        ma_presets = _ResponsiveControlRow(ma_container)
         ma_presets.pack(fill="x", pady=(4, 0))
-        self.btn_pilot_preset = ttk.Button(
-            ma_presets,
-            text="Pilot (Oct 15 2h)",
-            command=self._apply_pilot_preset,
-            width=16,
+        self.btn_pilot_preset = ma_presets.add(
+            ttk.Button(
+                ma_presets,
+                text="Pilot (Oct 15 2h)",
+                command=self._apply_pilot_preset,
+                width=16,
+            )
         )
-        self.btn_pilot_preset.pack(side="left", padx=(0, 4))
-        self.btn_full_r1_preset = ttk.Button(
-            ma_presets,
-            text="Full R1 (Oct15-Nov30)",
-            command=self._apply_full_r1_preset,
-            width=20,
+        self.btn_full_r1_preset = ma_presets.add(
+            ttk.Button(
+                ma_presets,
+                text="Full R1 (Oct15-Nov30)",
+                command=self._apply_full_r1_preset,
+                width=20,
+            )
         )
-        self.btn_full_r1_preset.pack(side="left", padx=(0, 4))
-        self.btn_5s_pilot_preset = ttk.Button(
-            ma_presets,
-            text="5s Pilot (Nov30 2h)",
-            command=self._apply_5s_pilot_preset,
-            width=18,
+        self.btn_5s_pilot_preset = ma_presets.add(
+            ttk.Button(
+                ma_presets,
+                text="5s Pilot (Nov30 2h)",
+                command=self._apply_5s_pilot_preset,
+                width=18,
+            )
         )
-        self.btn_5s_pilot_preset.pack(side="left")
-        self.btn_multi_asset_backfill = ttk.Button(
-            ma_presets,
-            text="Run Multi-Asset Backfill",
-            command=self._start_multi_asset_backfill,
-            width=22,
+        self.btn_multi_asset_backfill = ma_presets.add(
+            ttk.Button(
+                ma_presets,
+                text="Run Multi-Asset Backfill",
+                command=self._start_multi_asset_backfill,
+            )
         )
-        self.btn_multi_asset_backfill.pack(side="right")
 
         # 8. Operator Instrument Discovery & M1 Availability Probe
         ttk.Label(cfg_frame, text="Discovery & Probe:").grid(row=10, column=0, sticky="w", pady=4)
-        disc_frame = ttk.Frame(cfg_frame)
+        disc_frame = _ResponsiveControlRow(cfg_frame)
         disc_frame.grid(row=10, column=1, sticky="ew", pady=4, padx=4)
-        self.btn_discover_instruments = ttk.Button(
-            disc_frame,
-            text="Discover Market Instruments",
-            command=self._discover_market_instruments,
-            width=25,
+        self.btn_discover_instruments = disc_frame.add(
+            ttk.Button(
+                disc_frame,
+                text="Discover Market Instruments",
+                command=self._discover_market_instruments,
+                width=25,
+            )
         )
-        self.btn_discover_instruments.pack(side="left", padx=(0, 6))
-        self.btn_probe_m1 = ttk.Button(
-            disc_frame,
-            text="Probe M1 Availability",
-            command=self._probe_m1_availability,
-            width=20,
+        self.btn_probe_m1 = disc_frame.add(
+            ttk.Button(
+                disc_frame,
+                text="Probe M1 Availability",
+                command=self._probe_m1_availability,
+                width=20,
+            )
         )
-        self.btn_probe_m1.pack(side="left", padx=(0, 6))
-        self.btn_bounded_probes = ttk.Button(
-            disc_frame,
-            text="Run Bounded Discovery Probes",
-            command=self._run_bounded_discovery_probes,
-            width=26,
+        self.btn_bounded_probes = disc_frame.add(
+            ttk.Button(
+                disc_frame,
+                text="Run Bounded Discovery Probes",
+                command=self._run_bounded_discovery_probes,
+                width=26,
+            )
         )
-        self.btn_bounded_probes.pack(side="left")
 
         # 9. Milestone 5A/5B High-Resolution Diagnostics & Live Recording
         ttk.Label(cfg_frame, text="High-Res Diagnostics:").grid(
             row=11, column=0, sticky="nw", pady=4
         )
-        hr_frame = ttk.Frame(cfg_frame)
+        hr_frame = _ResponsiveControlRow(cfg_frame)
         hr_frame.grid(row=11, column=1, sticky="ew", pady=4, padx=4)
-        hr_row1 = ttk.Frame(hr_frame)
-        hr_row1.pack(fill="x")
         self.combo_hr_asset = ttk.Combobox(
-            hr_row1,
+            hr_frame,
             values=["EURUSD (1)", "EURUSD_OP (1861)", "Both (1 & 1861)"],
             state="readonly",
             width=18,
         )
         self.combo_hr_asset.current(2)
-        self.combo_hr_asset.pack(side="left", padx=(0, 6))
+        hr_frame.add(self.combo_hr_asset)
         self.combo_hr_duration = ttk.Combobox(
-            hr_row1,
+            hr_frame,
             values=["5m", "30m", "60m", "240m"],
             state="readonly",
             width=7,
         )
         self.combo_hr_duration.current(0)
-        self.combo_hr_duration.pack(side="left", padx=(0, 6))
-        self.btn_hr_probe = ttk.Button(
-            hr_row1,
-            text="Probe Historical Resolutions",
-            command=self._probe_high_res_resolutions,
-            width=24,
+        hr_frame.add(self.combo_hr_duration)
+        self.btn_hr_probe = hr_frame.add(
+            ttk.Button(
+                hr_frame,
+                text="Probe Historical Resolutions",
+                command=self._probe_high_res_resolutions,
+                width=24,
+            )
         )
-        self.btn_hr_probe.pack(side="left", padx=(0, 4))
-        self.btn_hr_5s_depth = ttk.Button(
-            hr_row1,
-            text="5s Depth Probes",
-            command=self._probe_5s_depth,
-            width=16,
+        self.btn_hr_5s_depth = hr_frame.add(
+            ttk.Button(
+                hr_frame,
+                text="5s Depth Probes",
+                command=self._probe_5s_depth,
+                width=16,
+            )
         )
-        self.btn_hr_5s_depth.pack(side="left")
-
-        hr_row2 = ttk.Frame(hr_frame)
-        hr_row2.pack(fill="x", pady=(4, 0))
-        self.btn_hr_live = ttk.Button(
-            hr_row2,
-            text="Observe Live Candle Updates",
-            command=self._observe_live_candle_updates,
-            width=24,
+        self.btn_hr_live = hr_frame.add(
+            ttk.Button(
+                hr_frame,
+                text="Observe Live Candle Updates",
+                command=self._observe_live_candle_updates,
+                width=24,
+            )
         )
-        self.btn_hr_live.pack(side="left", padx=(0, 4))
-        self.btn_hr_cross_res = ttk.Button(
-            hr_row2,
-            text="Verify 5s vs M1",
-            command=self._verify_cross_resolution,
-            width=15,
+        self.btn_hr_cross_res = hr_frame.add(
+            ttk.Button(
+                hr_frame,
+                text="Verify 5s vs M1",
+                command=self._verify_cross_resolution,
+                width=15,
+            )
         )
-        self.btn_hr_cross_res.pack(side="left", padx=(0, 4))
-        self.btn_hr_view = ttk.Button(
-            hr_row2,
-            text="View Diagnostic Evidence",
-            command=self._view_high_res_evidence,
-            width=22,
+        self.btn_hr_view = hr_frame.add(
+            ttk.Button(
+                hr_frame,
+                text="View Diagnostic Evidence",
+                command=self._view_high_res_evidence,
+                width=22,
+            )
         )
-        self.btn_hr_view.pack(side="left", padx=(0, 4))
-        self.btn_hr_export = ttk.Button(
-            hr_row2,
-            text="Export Evidence",
-            command=self._export_high_res_evidence,
-            width=15,
+        self.btn_hr_export = hr_frame.add(
+            ttk.Button(
+                hr_frame,
+                text="Export Evidence",
+                command=self._export_high_res_evidence,
+                width=15,
+            )
         )
-        self.btn_hr_export.pack(side="left")
 
     def _make_preset_handler(self, days: int) -> Callable[[], None]:
         return lambda: self._apply_preset(days)
@@ -798,11 +941,7 @@ class CollectionCenterPanel:
 
     def _plan_collection(self, *, start_after: bool = False) -> None:
         """Start planning on a worker thread; never block the Tk event loop."""
-        if self._active_operation is not None:
-            messagebox.showwarning(
-                "Operation in Progress",
-                f"An operation ({self._active_operation}) is currently in progress. Please wait.",
-            )
+        if self._reject_if_busy():
             return
 
         symbol = self.combo_symbol.get().strip().upper()
@@ -836,11 +975,12 @@ class CollectionCenterPanel:
         selected_account_label = self.combo_account.get()
         selected_account_id = self._accounts_map.get(selected_account_label)
         request: tuple[str, str, str, int] = (symbol, s_dt.isoformat(), e_dt.isoformat(), tf)
+        generation = self._begin_operation("planning")
+        if generation is None:
+            return
         self._plan_request = request
         self._plan_base_job_id = self.current_job_id
         self._pending_start_after_plan = bool(start_after)
-        generation = self._next_operation_generation()
-        self._set_controls_state("planning")
         self.lbl_status_badge.config(text="PLANNING...", foreground="#17324d")
         self._log(f"Analyzing existing coverage for {symbol} in background...")
         self._worker_thread = threading.Thread(
@@ -907,30 +1047,27 @@ class CollectionCenterPanel:
             logger.debug("Discarding stale planning result for job %s", job_id)
             return
         if self.current_job_id != self._plan_base_job_id:
-            self._active_operation = None
             self._plan_request = None
             self._plan_base_job_id = None
             self._pending_start_after_plan = False
-            self._set_controls_state(None)
+            self._finish_operation(generation)
             self._log("Selected job changed during planning; planned job was discarded.")
             return
         if self._current_plan_inputs() != request:
-            self._active_operation = None
             self._plan_request = None
             self._plan_base_job_id = None
             self._pending_start_after_plan = False
-            self._set_controls_state(None)
+            self._finish_operation(generation)
             self._log("Planning inputs changed during analysis; planned job was discarded.")
             return
 
         self._plan_request = None
         self._plan_base_job_id = None
-        self._active_operation = None
         self.current_job_id = job_id
         self._update_progress_display(progress)
         self._refresh_jobs(select_job_id=job_id)
         self._log(f"Planned job {job_id}: {len(missing)} missing intervals identified.")
-        self._set_controls_state(None)
+        self._finish_operation(generation)
 
         # A background plan alone never opens the broker. Only an explicit Start
         # request that was pending before planning may continue, and that path
@@ -943,11 +1080,10 @@ class CollectionCenterPanel:
         if generation != self._operation_generation:
             logger.debug("Discarding stale planning failure from generation %s", generation)
             return
-        self._active_operation = None
         self._plan_request = None
         self._plan_base_job_id = None
         self._pending_start_after_plan = False
-        self._set_controls_state(None)
+        self._finish_operation(generation)
         self.lbl_status_badge.config(text="PLANNING FAILED", foreground="#a82315")
         self._log(f"Planning failed: {err_msg}")
         messagebox.showerror("Planning Error", f"Failed to plan collection:\n{err_msg}")
@@ -988,7 +1124,16 @@ class CollectionCenterPanel:
             self._log(f"Status Note: {p.failure_reason}")
 
     def _set_controls_state(self, operation: str | None) -> None:
-        """Update operator control states according to the active operation."""
+        """Update operator control states according to the active operation.
+
+        ``operation`` is a UI state label, so idle labels normalize to ``None``
+        here. ``_active_operation`` must never hold a placeholder such as
+        "idle": the busy guard reads any non-None value as an operation that is
+        still running, which is what blocked every action after a probe.
+        """
+        if operation is not None:
+            label = operation.strip().lower()
+            operation = None if label in IDLE_STATE_LABELS else label
         self._active_operation = operation
         if operation == "planning":
             self.btn_plan.config(state="disabled")
@@ -1024,7 +1169,9 @@ class CollectionCenterPanel:
             self.btn_refresh_jobs.config(state="disabled")
             self.combo_symbol.config(state="disabled")
             self.combo_timeframe.config(state="disabled")
-        elif operation == "snapshot":
+        elif operation is not None:
+            # Non-cancellable background work: snapshot registration, discovery
+            # and bounded probes that expose no operator cancel path.
             self.btn_plan.config(state="disabled")
             self.btn_start.config(state="disabled")
             self.btn_stop.config(state="disabled", text="Stop / Pause")
@@ -1088,11 +1235,7 @@ class CollectionCenterPanel:
             self._plan_collection(start_after=True)
             return
 
-        if self._active_operation is not None:
-            messagebox.showwarning(
-                "Operation in Progress",
-                f"An operation ({self._active_operation}) is currently in progress. Please wait.",
-            )
+        if self._reject_if_busy():
             return
 
         block_reason = self._unverified_otc_block_reason(self.current_job_id)
@@ -1116,10 +1259,11 @@ class CollectionCenterPanel:
             return
 
         job_id = self.current_job_id
-        generation = self._next_operation_generation()
+        generation = self._begin_operation("collection", cancel_job_on_stop=True)
+        if generation is None:
+            return
         self._cancel_requested = False
         self._collection_start_time = time.monotonic()
-        self._set_controls_state("collection")
         self.lbl_status_badge.config(text="CONNECTING...", foreground="#17324d")
         self._log(
             f"Starting authorized collection session for job {job_id} "
@@ -1135,7 +1279,9 @@ class CollectionCenterPanel:
 
     def _stop_collection(self) -> None:
         self._cancel_requested = True
-        if self.current_job_id:
+        # Diagnostic probes share the "collection" control state but do not own
+        # the selected job; only a real collection may cancel its checkpoint.
+        if self._operation_cancels_job and self.current_job_id:
             with contextlib.suppress(Exception):
                 self.coordinator.cancel_collection(self.current_job_id)
         self._log("Cancellation requested by operator. Signaling background worker...")
@@ -1148,11 +1294,7 @@ class CollectionCenterPanel:
             )
             return
 
-        if self._active_operation is not None:
-            messagebox.showwarning(
-                "Operation in Progress",
-                f"An operation ({self._active_operation}) is currently in progress. Please wait.",
-            )
+        if self._reject_if_busy():
             return
 
         # Capture at request time, before confirmation and background broker
@@ -1178,10 +1320,11 @@ class CollectionCenterPanel:
             return
 
         job_id = self.current_job_id
-        generation = self._next_operation_generation()
+        generation = self._begin_operation("collection", cancel_job_on_stop=True)
+        if generation is None:
+            return
         self._cancel_requested = False
         self._collection_start_time = time.monotonic()
-        self._set_controls_state("collection")
         self.lbl_status_badge.config(text="RESUMING...", foreground="#b35900")
         self._log(
             f"Resuming collection for job {job_id} "
@@ -1311,11 +1454,7 @@ class CollectionCenterPanel:
         self._log("Applied 5s Pilot preset (2026-11-30T14:00Z to 16:00Z, S5, EURUSD + EURUSD_OP).")
 
     def _start_multi_asset_backfill(self) -> None:
-        if self._active_operation is not None:
-            messagebox.showwarning(
-                "Operation in Progress",
-                f"An operation ({self._active_operation}) is currently in progress. Please wait.",
-            )
+        if self._reject_if_busy():
             return
         selected = self.get_selected_multi_assets()
         if not selected:
@@ -1360,10 +1499,11 @@ class CollectionCenterPanel:
         ):
             return
 
-        self._next_operation_generation()
+        generation = self._begin_operation("collection")
+        if generation is None:
+            return
         self._cancel_requested = False
         self.current_job_id = None
-        self._set_controls_state("collection")
         self.lbl_status_badge.config(text="MULTI-ASSET RUNNING...", foreground="#17324d")
         for attr in ("lbl_job_id", "lbl_candles", "lbl_gaps", "lbl_pages", "lbl_dups"):
             lbl = getattr(self, attr, None)
@@ -1409,7 +1549,8 @@ class CollectionCenterPanel:
                 res = asyncio.run(_run())
 
                 def _done() -> None:
-                    self._set_controls_state("idle")
+                    if not self._finish_operation(generation):
+                        return
                     if res.failed_count > 0:
                         self.lbl_status_badge.config(
                             text=f"BATCH PARTIAL/FAILED ({res.failed_count} failed)",
@@ -1438,18 +1579,22 @@ class CollectionCenterPanel:
                 self._dispatch_to_ui(_done)
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
-                self._dispatch_to_ui(
-                    lambda: (
-                        self._set_controls_state("idle"),
-                        self._log(f"Multi-asset backfill failed: {err}"),
-                    )
-                )
+
+                def _err() -> None:
+                    if not self._finish_operation(generation):
+                        return
+                    self.lbl_status_badge.config(text="BATCH FAILED", foreground="#a82315")
+                    self._log(f"Multi-asset backfill failed: {err}")
+
+                self._dispatch_to_ui(_err)
 
         self._worker_thread = threading.Thread(target=_worker, daemon=True)
         self._worker_thread.start()
 
     def _discover_market_instruments(self) -> None:
         """Operator-initiated read-only instrument metadata discovery."""
+        if self._reject_if_busy():
+            return
         selected_account_label = self.combo_account.get()
         selected_account_id = self._accounts_map.get(selected_account_label)
         if not selected_account_id:
@@ -1465,6 +1610,9 @@ class CollectionCenterPanel:
         ):
             return
 
+        generation = self._begin_operation("discovery")
+        if generation is None:
+            return
         self._log("Starting operator-authorized read-only instrument discovery...")
 
         def _worker() -> None:
@@ -1491,6 +1639,8 @@ class CollectionCenterPanel:
                 res, out_path = asyncio.run(_run())
 
                 def _done() -> None:
+                    if not self._finish_operation(generation):
+                        return
                     status = str(res.get("status", "UNKNOWN"))
                     diag = res.get("diagnostics", {})
                     self._log(f"Discovery status={status} | saved (sanitized): {out_path}")
@@ -1527,17 +1677,20 @@ class CollectionCenterPanel:
                 err_path = save_discovery_evidence(
                     self.coordinator.repo_root, err_payload, prefix="discovery_error"
                 )
-                self._dispatch_to_ui(
-                    lambda: (
-                        self._log(f"Discovery failed: {err} (saved: {err_path})"),
-                        messagebox.showerror("Instrument Discovery Failed", err),
-                    )
-                )
+
+                def _err() -> None:
+                    self._finish_operation(generation)
+                    self._log(f"Discovery failed: {err} (saved: {err_path})")
+                    messagebox.showerror("Instrument Discovery Failed", err)
+
+                self._dispatch_to_ui(_err)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _probe_m1_availability(self) -> None:
         """Operator-initiated bounded 10-bar M1 availability probe for the selected symbol."""
+        if self._reject_if_busy():
+            return
         sym = self.combo_symbol.get().strip().upper()
         selected_account_label = self.combo_account.get()
         selected_account_id = self._accounts_map.get(selected_account_label)
@@ -1570,6 +1723,10 @@ class CollectionCenterPanel:
         ):
             return
 
+        generation = self._begin_operation("discovery")
+        if generation is None:
+            return
+
         def _worker() -> None:
             import asyncio
 
@@ -1598,20 +1755,31 @@ class CollectionCenterPanel:
 
             try:
                 res, out_path = asyncio.run(_run())
-                self._dispatch_to_ui(
-                    lambda: self._log(
+
+                def _done() -> None:
+                    if not self._finish_operation(generation):
+                        return
+                    self._log(
                         f"M1 Probe [{res['symbol']} id={res['active_id']}]: {res['status']} "
                         f"(count={res.get('returned_count', 0)}) -> {out_path}"
                     )
-                )
+
+                self._dispatch_to_ui(_done)
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
-                self._dispatch_to_ui(lambda: self._log(f"M1 Probe failed: {err}"))
+
+                def _err() -> None:
+                    self._finish_operation(generation)
+                    self._log(f"M1 Probe failed: {err}")
+
+                self._dispatch_to_ui(_err)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _run_bounded_discovery_probes(self) -> None:
         """Operator-initiated bounded (<=20 bars) probes for 1 vs 1861 and 1867/1865/1862."""
+        if self._reject_if_busy():
+            return
         selected_account_label = self.combo_account.get()
         selected_account_id = self._accounts_map.get(selected_account_label)
         if not selected_account_id:
@@ -1641,6 +1809,9 @@ class CollectionCenterPanel:
         ):
             return
 
+        generation = self._begin_operation("discovery")
+        if generation is None:
+            return
         self._log("Starting bounded diagnostic probes (1 vs 1861 and 1867/1865/1862)...")
 
         def _worker() -> None:
@@ -1669,6 +1840,8 @@ class CollectionCenterPanel:
                 res, out_path = asyncio.run(_run())
 
                 def _done() -> None:
+                    if not self._finish_operation(generation):
+                        return
                     comp = res["eurusd_reference_vs_op_1861"]["comparison"]
                     self._log(
                         f"EURUSD 1 vs 1861: overlap={comp['overlapping_timestamps']} "
@@ -1688,7 +1861,12 @@ class CollectionCenterPanel:
                 self._dispatch_to_ui(_done)
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
-                self._dispatch_to_ui(lambda: self._log(f"Bounded probes failed: {err}"))
+
+                def _err() -> None:
+                    self._finish_operation(generation)
+                    self._log(f"Bounded probes failed: {err}")
+
+                self._dispatch_to_ui(_err)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1702,6 +1880,8 @@ class CollectionCenterPanel:
 
     def _probe_high_res_resolutions(self) -> None:
         """Operator-initiated bounded sub-minute historical resolution probes (1s..60s, <=20 bars)."""
+        if self._reject_if_busy():
+            return
         selected_account_label = self.combo_account.get()
         selected_account_id = self._accounts_map.get(selected_account_label)
         if not selected_account_id:
@@ -1720,8 +1900,10 @@ class CollectionCenterPanel:
         ):
             return
 
+        generation = self._begin_operation("collection")
+        if generation is None:
+            return
         self._cancel_requested = False
-        self._set_controls_state("collection")
         self._log(f"Starting high-res historical probes for active_ids={aids}...")
 
         def _worker() -> None:
@@ -1760,7 +1942,8 @@ class CollectionCenterPanel:
                 res, out_path = asyncio.run(_run())
 
                 def _done() -> None:
-                    self._set_controls_state("idle")
+                    if not self._finish_operation(generation):
+                        return
                     self._log(f"High-res historical probe status={res['status']} -> {out_path}")
                     for r in res.get("results", []):
                         self._log(
@@ -1773,13 +1956,13 @@ class CollectionCenterPanel:
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
                 err_type = type(exc).__name__
-                self._dispatch_to_ui(
-                    lambda: (
-                        self._set_controls_state("idle"),
-                        self._log(f"High-res probe failed: {err_type}: {err}"),
-                        messagebox.showerror("High-Res Probe Error", err),
-                    )
-                )
+
+                def _err() -> None:
+                    self._finish_operation(generation)
+                    self._log(f"High-res probe failed: {err_type}: {err}")
+                    messagebox.showerror("High-Res Probe Error", err)
+
+                self._dispatch_to_ui(_err)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1790,6 +1973,8 @@ class CollectionCenterPanel:
 
     def _probe_5s_depth(self) -> None:
         """Operator-initiated bounded 5s historical depth probes (Oct 15, Nov 16, Nov 30)."""
+        if self._reject_if_busy():
+            return
         selected_account_label = self.combo_account.get()
         selected_account_id = self._accounts_map.get(selected_account_label)
         if not selected_account_id:
@@ -1805,8 +1990,10 @@ class CollectionCenterPanel:
             "Strictly read-only; no bulk collection or orders.",
         ):
             return
+        generation = self._begin_operation("collection")
+        if generation is None:
+            return
         self._cancel_requested = False
-        self._set_controls_state("collection")
         self._log(f"Starting 5s historical depth probes for active_ids={aids}...")
 
         def _worker() -> None:
@@ -1839,7 +2026,8 @@ class CollectionCenterPanel:
                 res, out_path = asyncio.run(_run())
 
                 def _done() -> None:
-                    self._set_controls_state("idle")
+                    if not self._finish_operation(generation):
+                        return
                     self._log(f"5s depth probe status={res['status']} -> {out_path}")
                     for r in res.get("results", []):
                         self._log(
@@ -1852,7 +2040,7 @@ class CollectionCenterPanel:
                 err = str(exc)
 
                 def _err() -> None:
-                    self._set_controls_state("idle")
+                    self._finish_operation(generation)
                     self._log(f"5s depth probes failed: {err}")
                     messagebox.showerror("5s Depth Probe Error", err)
 
@@ -1899,6 +2087,8 @@ class CollectionCenterPanel:
 
     def _observe_live_candle_updates(self) -> None:
         """Operator-initiated bounded passive live candle-generated observation."""
+        if self._reject_if_busy():
+            return
         selected_account_label = self.combo_account.get()
         selected_account_id = self._accounts_map.get(selected_account_label)
         if not selected_account_id:
@@ -1917,8 +2107,10 @@ class CollectionCenterPanel:
         ):
             return
 
+        generation = self._begin_operation("collection")
+        if generation is None:
+            return
         self._cancel_requested = False
-        self._set_controls_state("collection")
         self._log(
             f"Starting {dur_sec}s passive live candle-generated observation (active_id={aid})..."
         )
@@ -1961,7 +2153,8 @@ class CollectionCenterPanel:
                 res, out_path = asyncio.run(_run())
 
                 def _done() -> None:
-                    self._set_controls_state("idle")
+                    if not self._finish_operation(generation):
+                        return
                     self._log(
                         f"Live observation {res['status']}: updates={res['total_updates']} | "
                         f"partial={res['partial_updates_count']} | completed={res['completed_updates_count']} | "
@@ -1974,13 +2167,13 @@ class CollectionCenterPanel:
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
                 err_type = type(exc).__name__
-                self._dispatch_to_ui(
-                    lambda: (
-                        self._set_controls_state("idle"),
-                        self._log(f"Live observation failed: {err_type}: {err}"),
-                        messagebox.showerror("Live Observation Error", err),
-                    )
-                )
+
+                def _err() -> None:
+                    self._finish_operation(generation)
+                    self._log(f"Live observation failed: {err_type}: {err}")
+                    messagebox.showerror("Live Observation Error", err)
+
+                self._dispatch_to_ui(_err)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2039,9 +2232,8 @@ class CollectionCenterPanel:
     def _on_collection_completed(self, prog: CollectionProgress, generation: int) -> None:
         if not self._is_current_worker_result(generation, prog.job_id):
             return
-        self._active_operation = None
         self._update_progress_display(prog)
-        self._set_controls_state(None)
+        self._finish_operation(generation)
 
         if prog.status in (
             CollectionStatus.CANCELLED,
@@ -2061,9 +2253,8 @@ class CollectionCenterPanel:
     def _on_collection_failed(self, err_msg: str, generation: int, job_id: str) -> None:
         if not self._is_current_worker_result(generation, job_id):
             return
-        self._active_operation = None
+        self._finish_operation(generation)
         self.lbl_status_badge.config(text="ERROR / FAILED", foreground="#a82315")
-        self._set_controls_state(None)
         self._log(f"Collection halted due to error: {err_msg}")
         messagebox.showerror("Collection Stopped", f"Collection stopped with error:\n{err_msg}")
 
@@ -2072,11 +2263,7 @@ class CollectionCenterPanel:
             messagebox.showwarning("Verify Error", "No collection job selected to verify.")
             return
 
-        if self._active_operation is not None:
-            messagebox.showwarning(
-                "Operation in Progress",
-                f"An operation ({self._active_operation}) is currently in progress. Please wait.",
-            )
+        if self._reject_if_busy():
             return
 
         block_reason = self._unverified_otc_block_reason(self.current_job_id)
@@ -2086,10 +2273,11 @@ class CollectionCenterPanel:
             return
 
         job_id = self.current_job_id
-        generation = self._next_operation_generation()
+        generation = self._begin_operation("verification")
+        if generation is None:
+            return
         self._verify_cancel_requested = False
         self._op_start_time = time.monotonic()
-        self._set_controls_state("verification")
         self.lbl_status_badge.config(text="VERIFYING...", foreground="#17324d")
         self.progress_bar["value"] = 0.0
         self._log(f"Starting background integrity verification for job {job_id}...")
@@ -2184,8 +2372,7 @@ class CollectionCenterPanel:
 
         status = report.get("status")
         if status == "CANCELLED":
-            self._active_operation = None
-            self._set_controls_state(None)
+            self._finish_operation(generation)
             self.lbl_status_badge.config(text="CANCELLED", foreground="#b35900")
             self._log(f"Verification of job {job_id} was cancelled by operator.")
             return
@@ -2202,12 +2389,10 @@ class CollectionCenterPanel:
             ):
                 self._start_snapshot_worker(job_id, report, generation)
             else:
-                self._active_operation = None
-                self._set_controls_state(None)
+                self._finish_operation(generation)
             return
         if not report.get("verified"):
-            self._active_operation = None
-            self._set_controls_state(None)
+            self._finish_operation(generation)
             self.lbl_status_badge.config(text=status or "UNVERIFIED", foreground="#a82315")
             msg = (
                 f"Job {job_id} could not be verified complete.\n"
@@ -2232,14 +2417,12 @@ class CollectionCenterPanel:
         ):
             self._start_snapshot_worker(job_id, report, generation)
         else:
-            self._active_operation = None
-            self._set_controls_state(None)
+            self._finish_operation(generation)
 
     def _on_verification_failed(self, job_id: str, err_msg: str, generation: int = 0) -> None:
         if not self._is_current_worker_result(generation, job_id):
             return
-        self._active_operation = None
-        self._set_controls_state(None)
+        self._finish_operation(generation)
         self.lbl_status_badge.config(text="VERIFICATION FAILED", foreground="#a82315")
         self._log(f"Verification failed for job {job_id}: {err_msg}")
         messagebox.showerror("Verification Error", f"Verification failed:\n{err_msg}")
@@ -2247,7 +2430,9 @@ class CollectionCenterPanel:
     def _start_snapshot_worker(
         self, job_id: str, report: dict[str, Any], generation: int = 0
     ) -> None:
-        self._active_operation = "snapshot"
+        # The verification generation keeps ownership of the slot: registering
+        # the snapshot continues that operation rather than starting a new one.
+        self._operation_cancels_job = False
         self._set_controls_state("snapshot")
         self.lbl_status_badge.config(text="CREATING SNAPSHOT...", foreground="#17324d")
         self._log(f"Registering immutable research snapshot for job {job_id} in background...")
@@ -2273,8 +2458,7 @@ class CollectionCenterPanel:
     def _on_snapshot_completed(self, job_id: str, snap: Any, generation: int = 0) -> None:
         if not self._is_current_worker_result(generation, job_id):
             return
-        self._active_operation = None
-        self._set_controls_state(None)
+        self._finish_operation(generation)
         self.lbl_status_badge.config(text="SNAPSHOT REGISTERED", foreground="#1e6b20")
         snap_id = snap.manifest.snapshot_id
         self._log(f"Created immutable research snapshot: {snap_id}")
@@ -2307,8 +2491,7 @@ class CollectionCenterPanel:
     def _on_snapshot_failed(self, job_id: str, err_msg: str, generation: int = 0) -> None:
         if not self._is_current_worker_result(generation, job_id):
             return
-        self._active_operation = None
-        self._set_controls_state(None)
+        self._finish_operation(generation)
         self.lbl_status_badge.config(text="SNAPSHOT FAILED", foreground="#a82315")
         self._log(f"Snapshot registration failed: {err_msg}")
         messagebox.showerror("Snapshot Error", f"Failed registering snapshot:\n{err_msg}")

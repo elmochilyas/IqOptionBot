@@ -800,3 +800,49 @@ def evaluate_research_decision(
         reasons=tuple(reasons),
         gate_results=gates,
     )
+
+
+def evaluate_trial_from_prediction_evidence(
+    report: WalkForwardEvaluationReport,
+    df: Any,
+    *,
+    payout_rate: float = DEFAULT_HYPOTHETICAL_PAYOUT,
+    n_hypotheses: int = 1,
+) -> tuple[PayoutScenarioReport, PairedComparisonResult, ResearchDecisionReport]:
+    """Compute payout, paired day-block comparison, and ResearchDecision from saved Parquet rows."""
+    if len(df) == 0:
+        payout = payout_from_walk_forward_report(report, payout_rate=payout_rate)
+        dec = evaluate_research_decision(report, payout=payout, paired=None)
+        empty_paired = paired_baseline_comparison([], [], [], [], [], [])
+        return payout, empty_paired, dec
+
+    y_true = df["actual_label"].to_numpy(dtype=int)
+    p_cal = df["calibrated_prob_up"].to_numpy(dtype=float)
+    cand_dir = df["predicted_direction"].tolist()
+    cand_pred = [1 if d == "UP" else 0 for d in cand_dir]
+    base_dir = df["baseline_direction"].tolist()
+    base_pred = [1 if d == "UP" else 0 for d in base_dir]
+    base_prob = df["baseline_prob_up"].to_numpy(dtype=float)
+    ts = df["decision_ts"].to_numpy(dtype=int)
+    accepted = df["accepted"].to_numpy(dtype=bool)
+    folds = df["fold_index"].to_numpy(dtype=int)
+
+    payout = evaluate_payout_economics(
+        y_true,
+        p_cal,
+        payout_rate=payout_rate,
+        selective_threshold=float(report.confidence_threshold),
+        fold_ids=folds,
+    )
+    paired = paired_baseline_comparison(
+        y_true,
+        cand_pred,
+        p_cal,
+        base_pred,
+        base_prob,
+        ts,
+        selected_mask=accepted,
+        n_hypotheses=max(1, n_hypotheses),
+    )
+    decision = evaluate_research_decision(report, payout=payout, paired=paired)
+    return payout, paired, decision

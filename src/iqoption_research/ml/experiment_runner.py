@@ -308,8 +308,11 @@ class ExperimentRunner:
 
         suite_hash = hashlib.sha256(exp_plan.plan_id.encode()).hexdigest()[:8]
         suite_id = f"suite_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}_{suite_hash}"
+        summary_dir = self.repo_root / DEFAULT_EXPERIMENTS_DIR / suite_id
+        summary_dir.mkdir(parents=True, exist_ok=True)
 
         reports: list[WalkForwardEvaluationReport] = []
+        prediction_artifacts: dict[str, str] = {}
         completed = 0
         failed = 0
         total = len(trials_to_run)
@@ -341,6 +344,8 @@ class ExperimentRunner:
             )
 
             try:
+                pred_rows: list[dict[str, Any]] = []
+                fold_bounds: list[dict[str, Any]] = []
                 rep = run_walk_forward_evaluation(
                     candles=dev_candles,
                     pipeline=pipe,
@@ -355,7 +360,26 @@ class ExperimentRunner:
                     min_selected_samples=exp_plan.min_selected_samples,
                     min_coverage=exp_plan.min_coverage,
                     bootstrap_replicates=2000,
+                    out_predictions=pred_rows,
+                    out_fold_boundaries=fold_bounds,
                 )
+                from iqoption_research.ml.prediction_evidence import save_trial_predictions_parquet
+
+                p_path, _ = save_trial_predictions_parquet(
+                    summary_dir,
+                    trial_id=trial.trial_id,
+                    suite_id=suite_id,
+                    snapshot_id=target_snap.manifest.snapshot_id,
+                    partition_manifest_id=manifest.manifest_id,
+                    model_family=trial.model_family,
+                    feature_set=trial.feature_set,
+                    horizon_bars=int(spec.horizon_bars),
+                    calibration_method=trial.calibration_method,
+                    confidence_threshold=float(trial.confidence_threshold),
+                    rows=pred_rows,
+                    fold_boundaries=fold_bounds,
+                )
+                prediction_artifacts[trial.trial_id] = str(p_path.relative_to(summary_dir))
                 reports.append(rep)
                 completed += 1
                 # Save to db
@@ -410,10 +434,10 @@ class ExperimentRunner:
         )
 
         # Save summary JSON
-        summary_dir = self.repo_root / DEFAULT_EXPERIMENTS_DIR / suite_id
-        summary_dir.mkdir(parents=True, exist_ok=True)
+        summary_dict = summary.to_dict()
+        summary_dict["prediction_artifacts"] = prediction_artifacts
         (summary_dir / "summary.json").write_text(
-            json.dumps(summary.to_dict(), indent=2), encoding="utf-8"
+            json.dumps(summary_dict, indent=2), encoding="utf-8"
         )
 
         return summary

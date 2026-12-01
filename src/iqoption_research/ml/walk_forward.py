@@ -360,6 +360,8 @@ def run_walk_forward_evaluation(
     min_coverage: float = 0.01,
     bootstrap_replicates: int = DEFAULT_BOOTSTRAP_REPLICATES,
     bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    out_predictions: list[dict[str, Any]] | None = None,
+    out_fold_boundaries: list[dict[str, Any]] | None = None,
 ) -> WalkForwardEvaluationReport:
     """Run leak-free chronological walk-forward validation and uncertainty analysis."""
     n_candles = len(candles)
@@ -378,6 +380,15 @@ def run_walk_forward_evaluation(
 
     # Filter out warmup bars from evaluation consideration
     valid_mask_all = valid_mask_all & (~feat_matrix.warmup_mask)
+
+    regimes_all: list[Any] | None = None
+    if out_predictions is not None:
+        try:
+            from iqoption_research.ml.regimes import CausalMarketRegimeClassifier
+
+            regimes_all = CausalMarketRegimeClassifier().classify_series(candles)
+        except Exception:  # noqa: BLE001
+            regimes_all = None
 
     # 2. Divide available chronological data into K expanding folds
     buffer_bars = purging_bars + embargo_bars
@@ -547,6 +558,65 @@ def run_walk_forward_evaluation(
         all_pooled_probs.extend(p_up.tolist())
         all_pooled_targets.extend(y_val.tolist())
         all_pooled_timestamps.extend(ts_val.tolist())
+
+        if out_fold_boundaries is not None:
+            tr_ts = ts_all[tr_mask]
+            cal_ts = ts_all[cal_mask] if np.any(cal_mask) else tr_ts
+            out_fold_boundaries.append({
+                "fold_index": fold_i,
+                "train_from_ts": int(tr_ts[0]),
+                "train_to_ts": int(tr_ts[-1]),
+                "cal_from_ts": int(cal_ts[0]),
+                "cal_to_ts": int(cal_ts[-1]),
+                "val_from_ts": int(ts_val[0]),
+                "val_to_ts": int(ts_val[-1]),
+                "train_samples": len(y_tr),
+                "cal_samples": len(y_cal),
+                "val_samples": int(n_val),
+            })
+
+        if out_predictions is not None:
+            val_indices = np.flatnonzero(val_mask)
+            h_sec = int(target_spec.horizon_bars) * 60
+            for t_i in range(n_val):
+                dts = int(ts_val[t_i])
+                dt_utc = datetime.fromtimestamp(dts, UTC)
+                hr = dt_utc.hour
+                if 12 <= hr < 16:
+                    sess_name = "LONDON_NY_OVERLAP"
+                elif 7 <= hr < 12:
+                    sess_name = "LONDON_EUROPEAN"
+                elif 16 <= hr < 21:
+                    sess_name = "NEW_YORK_US"
+                elif 0 <= hr < 7:
+                    sess_name = "TOKYO_ASIAN"
+                else:
+                    sess_name = "OFF_HOURS"
+
+                regime_str = "UNKNOWN"
+                if regimes_all is not None:
+                    c_idx = int(val_indices[t_i])
+                    if 0 <= c_idx < len(regimes_all):
+                        reg = regimes_all[c_idx]
+                        regime_str = f"{reg.volatility.value}|{reg.trend.value}"
+
+                out_predictions.append({
+                    "trial_id": trial_id,
+                    "fold_index": fold_i,
+                    "decision_ts": dts,
+                    "target_ts": dts + h_sec,
+                    "actual_label": int(y_val[t_i]),
+                    "uncalibrated_prob_up": float(val_raw_probs[t_i, 1]),
+                    "calibrated_prob_up": float(p_up[t_i]),
+                    "predicted_direction": decisions[t_i],
+                    "accepted": bool(is_selected[t_i]),
+                    "confidence_threshold": float(confidence_threshold),
+                    "baseline_prob_up": float(maj_probs[t_i]),
+                    "baseline_direction": "UP" if maj_probs[t_i] >= 0.5 else "DOWN",
+                    "utc_hour": hr,
+                    "utc_session": sess_name,
+                    "market_regime": regime_str,
+                })
 
     # 3. Pooled Out-Of-Sample Performance
     tot_opps = len(all_pooled_targets)

@@ -485,9 +485,16 @@ def test_bounded_diagnostic_probe_allowlist_and_comparison() -> None:
     )
     from iqoption_research.market_data.instruments import SUPPORTED_INSTRUMENTS
 
-    # Spot allowlist and registry remain untouched
+    # Spot allowlist and Spot registry remain untouched
     assert SPOT_ALLOWED_ACTIVE_IDS == (1,)
-    assert set(SUPPORTED_INSTRUMENTS.keys()) == {"EURUSD", "EURUSD_OTC"}
+    assert set(SUPPORTED_INSTRUMENTS.keys()) == {
+        "EURUSD",
+        "EURUSD_OTC",
+        "EURUSD_OP",
+        "EURGBP_OP",
+        "USDJPY_OP",
+        "GBPUSD_OP",
+    }
 
     for aid in (1, 1861, 1862, 1865, 1867):
         frame = {
@@ -577,3 +584,111 @@ def test_bounded_diagnostic_probe_allowlist_and_comparison() -> None:
     assert comp["overlapping_timestamps"] == 2
     assert comp["streams_identical_on_overlap"] is False
     assert comp["max_ohlc_abs_diff"] == pytest.approx(5e-6, abs=1e-9)
+
+
+def test_options_product_namespaces_pilot_and_cross_asset_compatibility(tmp_path: Path) -> None:
+    from iqoption_research.connectors.iqoption.exceptions import (
+        TradingNotAllowedError,
+        UnsupportedInstrumentError,
+    )
+    from iqoption_research.connectors.iqoption.protocol import (
+        MULTI_ASSET_RESEARCH_ACTIVE_IDS,
+        OPTIONS_PRODUCT_RESEARCH_ACTIVE_IDS,
+        SPOT_ALLOWED_ACTIVE_IDS,
+        validate_spot_market_data_frame,
+    )
+    from iqoption_research.market_data.instruments import InstrumentRegistry
+    from iqoption_research.market_data.multi_asset_backfill import (
+        IDENTITY_ENVELOPE_LIMITATION,
+        OPTIONS_PRODUCT_RESEARCH_SYMBOLS,
+        PILOT_END_UTC,
+        PILOT_START_UTC,
+    )
+
+    # 1. Spot allowlist unchanged; options-product IDs explicitly scoped
+    assert SPOT_ALLOWED_ACTIVE_IDS == (1,)
+    assert OPTIONS_PRODUCT_RESEARCH_ACTIVE_IDS == (1861, 1862, 1865, 1867)
+    assert MULTI_ASSET_RESEARCH_ACTIVE_IDS == (1, 1861, 1862, 1865, 1867)
+
+    # 2. Spot vs options-product separation and unverified Spot rejection
+    eur_spot = InstrumentRegistry.get("EURUSD")
+    eur_op = InstrumentRegistry.get("EURUSD_OP")
+    assert eur_spot.active_id == 1 and eur_spot.product_classification == "SPOT"
+    assert eur_op.active_id == 1861 and eur_op.product_classification == "OPTIONS_PRODUCT"
+    assert eur_op.pip_size is None
+    assert InstrumentRegistry.get("USDJPY_OP").active_id == 1865
+    assert usd_orientation_sign("USDJPY_OP") == -1.0
+    for unverified_spot in ("GBPUSD", "USDJPY", "EURGBP"):
+        with pytest.raises(UnsupportedInstrumentError):
+            InstrumentRegistry.get(unverified_spot)
+
+    # OTC IDs (76, 77, 81, 85) rejected even under multi-asset research scope
+    for otc_id in (76, 77, 81, 85):
+        with pytest.raises(TradingNotAllowedError):
+            validate_spot_market_data_frame(
+                {
+                    "name": "sendMessage",
+                    "msg": {
+                        "name": "get-candles",
+                        "version": "2.0",
+                        "body": {"active_id": otc_id, "size": 60, "count": 10, "to": 1792065660},
+                    },
+                },
+                authenticated=True,
+                allowed_active_ids=MULTI_ASSET_RESEARCH_ACTIVE_IDS,
+                allowed_timeframes=(60,),
+            )
+
+    # 3. Synthetic 2-hour Pilot run over all 4 *_OP streams
+    coord = HistoricalCollectionCoordinator(repo_root=tmp_path)
+    ma = MultiAssetBackfillCoordinator(coord)
+    pilot_start = int(datetime.fromisoformat(PILOT_START_UTC).timestamp())
+    pilot_end = int(datetime.fromisoformat(PILOT_END_UTC).timestamp())
+    count = (pilot_end - pilot_start) // 60
+
+    async def _pilot_get_candles(
+        symbol: str, size: int, count: int, *, endtime: int | None = None
+    ) -> list[Candle]:
+        inst = InstrumentRegistry.get(symbol)
+        return _make_candles(inst.symbol, inst.active_id, pilot_start, count, seed=inst.active_id)
+
+    client = SimpleNamespace()
+    client.assert_read_only = lambda: None
+    client.get_candles = AsyncMock(side_effect=_pilot_get_candles)
+
+    res = asyncio.run(
+        ma.run_backfill(
+            symbols=OPTIONS_PRODUCT_RESEARCH_SYMBOLS,
+            start_utc=PILOT_START_UTC,
+            end_utc=PILOT_END_UTC,
+            client=client,
+            is_synthetic=True,
+            operator_authorized=True,
+            register_snapshots=False,
+        )
+    )
+    assert len(res.asset_reports) == 4
+    for rep in res.asset_reports:
+        assert rep.product_classification == "OPTIONS_PRODUCT"
+        assert rep.identity_limitation == IDENTITY_ENVELOPE_LIMITATION
+        assert rep.job_id is not None
+
+    # 4. Alignment & cross-asset feature compatibility (EURUSD Spot target + *_OP aux)
+    eur_c = _make_candles("EURUSD", 1, pilot_start, count, base_price=1.10, seed=1)
+    gbp_op_c = _make_candles("GBPUSD_OP", 1867, pilot_start, count, base_price=1.27, seed=2)
+    jpy_op_c = _make_candles("USDJPY_OP", 1865, pilot_start, count, base_price=150.0, seed=3)
+    eg_op_c = _make_candles("EURGBP_OP", 1862, pilot_start, count, base_price=0.86, seed=4)
+
+    s_eur = _register_snapshot(tmp_path, "rds_pilot_eur", eur_c)
+    s_gbp = _register_snapshot(tmp_path, "rds_pilot_gbp_op", gbp_op_c)
+    s_jpy = _register_snapshot(tmp_path, "rds_pilot_jpy_op", jpy_op_c)
+    s_eg = _register_snapshot(tmp_path, "rds_pilot_eg_op", eg_op_c)
+
+    bundle = build_synchronized_multi_asset_dataset(
+        tmp_path, s_eur, [s_gbp, s_jpy, s_eg], save=False
+    )
+    assert bundle.manifest.target_symbol == "EURUSD"
+    assert bundle.manifest.common_eligible_count == count
+    fm = compute_cross_asset_features(bundle)
+    assert "x_usdjpy_op_ret_1" in fm.cross_feature_names
+    assert "x_agg_triangular_div_1" in fm.cross_feature_names

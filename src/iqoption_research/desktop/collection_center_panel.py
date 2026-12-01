@@ -1291,18 +1291,48 @@ class CollectionCenterPanel:
                 res, out_path = asyncio.run(_run())
 
                 def _done() -> None:
-                    self._log(f"Discovery saved (sanitized): {out_path}")
+                    status = str(res.get("status", "UNKNOWN"))
+                    diag = res.get("diagnostics", {})
+                    self._log(f"Discovery status={status} | saved (sanitized): {out_path}")
+                    self._log(
+                        f"  diagnostics: response_name={diag.get('response_name')!r}, "
+                        f"msg_keys={diag.get('msg_keys')}, "
+                        f"actives_scanned={diag.get('total_actives_scanned', 0)}, "
+                        f"rejections={diag.get('rejection_reasons')}, "
+                        f"broker_error={diag.get('broker_error')!r}"
+                    )
                     for item in res.get("instruments", []):
                         self._log(
                             f"  {item['symbol']} | id={item['active_id']} | otc={item['is_otc']} | "
                             f"type={item['instrument_type']} | prec={item['precision']} | "
                             f"enabled={item['enabled']} | candle_verified={item['candle_availability_verified']}"
                         )
+                    if status != "DISCOVERY_VERIFIED":
+                        messagebox.showwarning(
+                            "Instrument Discovery Incomplete",
+                            f"Discovery completed with status {status} (count={res.get('count', 0)}).\n"
+                            f"Inspect diagnostics in:\n{out_path}",
+                        )
 
                 self._dispatch_to_ui(_done)
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
-                self._dispatch_to_ui(lambda: self._log(f"Discovery failed: {err}"))
+                err_payload = {
+                    "discovered_at_utc": datetime.now(UTC).isoformat(),
+                    "status": "REQUEST_FAILED",
+                    "count": 0,
+                    "instruments": [],
+                    "diagnostics": {"broker_error": err},
+                }
+                err_path = save_discovery_evidence(
+                    self.coordinator.repo_root, err_payload, prefix="discovery_error"
+                )
+                self._dispatch_to_ui(
+                    lambda: (
+                        self._log(f"Discovery failed: {err} (saved: {err_path})"),
+                        messagebox.showerror("Instrument Discovery Failed", err),
+                    )
+                )
 
         threading.Thread(target=_worker, daemon=True).start()
 

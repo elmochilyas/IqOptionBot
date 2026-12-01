@@ -381,6 +381,8 @@ def test_instrument_discovery_protocol_sanitization_and_probe_allowlist(tmp_path
         validate_spot_market_data_frame,
     )
     from iqoption_research.market_data.instrument_discovery import (
+        DiscoveryStatus,
+        analyze_initialization_data_response,
         parse_initialization_data_actives,
         save_discovery_evidence,
     )
@@ -392,20 +394,30 @@ def test_instrument_discovery_protocol_sanitization_and_probe_allowlist(tmp_path
     }
     validate_spot_market_data_frame(valid_frame, authenticated=True)
 
+    # 1. Realistic IQ Option prefixes ("front.EURUSD", "fx.USDJPY") & dynamic category discovery
     fake_resp = {
+        "name": "initialization-data",
+        "request_id": "init-1",
         "msg": {
             "forex": {
                 "actives": {
-                    "1": {"name": "EUR/USD", "enabled": True, "precision": 5, "pip_size": 0.0001},
-                    "5": {"name": "GBP/USD", "enabled": True, "precision": 5},
-                    "6": {"name": "USD/JPY", "enabled": True, "precision": 3},
+                    "1": {
+                        "name": "front.EURUSD",
+                        "enabled": True,
+                        "precision": 5,
+                        "pip_size": 0.0001,
+                    },
+                    "5": {"name": "front.GBP/USD", "enabled": True, "precision": 5},
+                    "6": {"name": "fx.USDJPY", "enabled": True, "precision": 3},
                     "2": {"name": "EUR/GBP", "enabled": True, "precision": 5},
-                    "76": {"name": "EUR/USD-OTC", "enabled": True, "precision": 5},
+                    "76": {"name": "front.EUR/USD-OTC", "enabled": True, "precision": 5},
                 }
             }
-        }
+        },
     }
-    items = parse_initialization_data_actives(fake_resp)
+    items, status, diag = analyze_initialization_data_response(fake_resp)
+    assert status == DiscoveryStatus.DISCOVERY_VERIFIED
+    assert diag["total_actives_scanned"] == 5
     by_sym = {(i.symbol, i.is_otc): i for i in items}
     assert by_sym["EURUSD", False].active_id == 1
     assert by_sym["GBPUSD", False].active_id == 5
@@ -414,11 +426,47 @@ def test_instrument_discovery_protocol_sanitization_and_probe_allowlist(tmp_path
     assert by_sym["EURUSD_OTC", True].active_id == 76
     assert all(not i.candle_availability_verified for i in items)
 
+    # 2. Explicit failure/empty/schema classifications
+    _, st_empty, _ = analyze_initialization_data_response({
+        "name": "initialization-data",
+        "msg": {},
+    })
+    assert st_empty == DiscoveryStatus.EMPTY_RESPONSE
+
+    _, st_schema, _ = analyze_initialization_data_response({
+        "name": "unexpected",
+        "msg": {"foo": 1},
+    })
+    assert st_schema == DiscoveryStatus.UNSUPPORTED_RESPONSE_SCHEMA
+
+    _, st_nomatch, d_nomatch = analyze_initialization_data_response({
+        "name": "initialization-data",
+        "msg": {"binary": {"actives": {"99": {"name": "BTCUSD"}}}},
+    })
+    assert st_nomatch == DiscoveryStatus.NO_MATCHING_INSTRUMENTS
+    assert d_nomatch["rejection_reasons"]["filtered_by_target_symbols"] == 1
+    assert "BTCUSD" in d_nomatch["sample_raw_names"]
+
+    _, st_fail, d_fail = analyze_initialization_data_response({
+        "name": "result",
+        "msg": {"isSuccessful": False, "message": "not authorized"},
+    })
+    assert st_fail == DiscoveryStatus.REQUEST_FAILED
+    assert "not authorized" in (d_fail["broker_error"] or "")
+
+    assert len(parse_initialization_data_actives(fake_resp)) == 5
+
     saved = save_discovery_evidence(
         tmp_path,
-        {"ssid": "secret-ssid", "token": "secret", "instruments": [i.to_dict() for i in items]},
+        {
+            "ssid": "secret-ssid",
+            "token": "secret",
+            "balances": [{"amount": 1000}],
+            "instruments": [i.to_dict() for i in items],
+        },
     )
     saved_doc = json.loads(saved.read_text(encoding="utf-8"))
     assert "ssid" not in saved_doc
     assert "token" not in saved_doc
+    assert "balances" not in saved_doc
     assert len(saved_doc["instruments"]) == 5

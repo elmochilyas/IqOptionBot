@@ -821,7 +821,8 @@ class AsyncIQOption:
         registers unverified instruments.
         """
         from iqoption_research.market_data.instrument_discovery import (
-            parse_initialization_data_actives,
+            DiscoveryStatus,
+            analyze_initialization_data_response,
         )
 
         self.assert_read_only()
@@ -831,18 +832,44 @@ class AsyncIQOption:
 
         req_id = f"init-{next(self._request_counter)}"
         inner = {"name": "get-initialization-data", "version": "4.0", "body": {}}
-        response = await ws.send_and_wait(
-            "sendMessage",
-            inner,
-            request_id=req_id,
-            timeout=self._config.request_timeout,
+        try:
+            response = await ws.send_and_wait(
+                "sendMessage",
+                inner,
+                request_id=req_id,
+                timeout=self._config.request_timeout,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "discovered_at_utc": datetime.now(UTC).isoformat(),
+                "status": DiscoveryStatus.REQUEST_FAILED.value,
+                "target_symbols": list(target_symbols),
+                "count": 0,
+                "instruments": [],
+                "diagnostics": {
+                    "response_name": None,
+                    "has_request_id": False,
+                    "top_level_keys": [],
+                    "msg_keys": [],
+                    "category_actives_counts": {},
+                    "total_actives_scanned": 0,
+                    "sample_raw_names": [],
+                    "rejection_reasons": {},
+                    "broker_error": f"{type(exc).__name__}: {exc}",
+                },
+                "note": "Discovery request failed before a valid response was parsed.",
+            }
+
+        items, status, diagnostics = analyze_initialization_data_response(
+            response, target_symbols=target_symbols
         )
-        items = parse_initialization_data_actives(response, target_symbols=target_symbols)
         return {
             "discovered_at_utc": datetime.now(UTC).isoformat(),
+            "status": status.value,
             "target_symbols": list(target_symbols),
             "count": len(items),
             "instruments": [item.to_dict() for item in items],
+            "diagnostics": diagnostics,
             "note": (
                 "Metadata only. Discovered instruments are NOT automatically registered "
                 "and candle availability is NOT yet independently verified."

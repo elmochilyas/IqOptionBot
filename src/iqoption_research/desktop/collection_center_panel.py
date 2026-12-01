@@ -515,7 +515,7 @@ class CollectionCenterPanel:
                 self.combo_account["values"] = ["No vault accounts (offline mode)"]
                 self.combo_account.current(0)
 
-    def _refresh_jobs(self) -> None:
+    def _refresh_jobs(self, select_job_id: str | None = None) -> None:
         with contextlib.suppress(Exception):
             jobs = self.coordinator.list_jobs()
             self._jobs_map.clear()
@@ -525,6 +525,12 @@ class CollectionCenterPanel:
                 self._jobs_map[lbl] = j.job_id
                 labels.append(lbl)
             self.combo_jobs["values"] = labels
+            target_id = select_job_id or self.current_job_id
+            if target_id:
+                for idx, lbl in enumerate(labels):
+                    if self._jobs_map.get(lbl) == target_id:
+                        self.combo_jobs.current(idx)
+                        return
             if labels and not self.current_job_id:
                 self.combo_jobs.current(0)
                 self._on_job_selected()
@@ -753,7 +759,7 @@ class CollectionCenterPanel:
         self._active_operation = None
         self.current_job_id = job_id
         self._update_progress_display(progress)
-        self._refresh_jobs()
+        self._refresh_jobs(select_job_id=job_id)
         self._log(f"Planned job {job_id}: {len(missing)} missing intervals identified.")
         self._set_controls_state(None)
 
@@ -1327,11 +1333,20 @@ class CollectionCenterPanel:
         self._active_operation = None
         self._set_controls_state(None)
         self.lbl_status_badge.config(text="SNAPSHOT REGISTERED", foreground="#1e6b20")
-        self._log(f"Created immutable research snapshot: {snap.manifest.snapshot_id}")
+        snap_id = snap.manifest.snapshot_id
+        self._log(f"Created immutable research snapshot: {snap_id}")
+        self._refresh_jobs(select_job_id=job_id)
+        lab = getattr(self.dashboard, "laboratory", None)
+        if lab is not None and hasattr(lab, "refresh"):
+            with contextlib.suppress(Exception):
+                lab.refresh(select_snapshot_id=snap_id)
+        ws = getattr(self.dashboard, "workstation", None)
+        if ws is not None and hasattr(ws, "refresh"):
+            with contextlib.suppress(Exception):
+                ws.refresh()
         messagebox.showinfo(
             "Snapshot Registered",
-            f"Snapshot successfully created:\n{snap.manifest.snapshot_id}\n"
-            f"Candles: {snap.manifest.total_candles:,}",
+            f"Snapshot successfully created:\n{snap_id}\nCandles: {snap.manifest.total_candles:,}",
         )
 
     def _on_snapshot_failed(self, job_id: str, err_msg: str, generation: int = 0) -> None:

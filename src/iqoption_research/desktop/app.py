@@ -383,9 +383,31 @@ class Dashboard:
             return
         self._finalize_close()
 
+    def sync_account_header(self) -> None:
+        """Synchronize the global header and overview from the authoritative account selection."""
+        ws = getattr(self, "workstation", None)
+        if ws is None:
+            return
+        sel = ws.selection
+        label = sel.accounts.get(sel.selected) if sel.selected else None
+        if hasattr(self, "hdr_account"):
+            self.hdr_account.configure(
+                text=f"Account: {label} (Not connected)" if label else "Account: None"
+            )
+        conn = self.process.live_state().get("connection", "DISCONNECTED")
+        if hasattr(self, "hdr_conn"):
+            tone = "success" if conn == "CONNECTED" else "neutral"
+            self.hdr_conn.set(conn, state=tone)
+        if hasattr(self, "overview_panel"):
+            self.overview_panel.update_state({
+                "accounts_count": len(sel.accounts),
+                "selected_account": label or "None",
+            })
+
     def render(self) -> None:
         if self.snapshot is None:
             return
+        self.sync_account_header()
         snapshot = self.snapshot
         status, study = snapshot["status"], snapshot["study"]
         connection = self.process.live_state().get("connection", "DISCONNECTED")

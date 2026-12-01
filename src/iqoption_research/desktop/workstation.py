@@ -212,6 +212,9 @@ class WorkstationPanels:
                 )
             if self.dashboard.snapshot is not None:
                 self.dashboard.render()
+            sync = getattr(self.dashboard, "sync_account_header", None)
+            if callable(sync):
+                sync()
         except ValueError as exc:
             messagebox.showerror("Account selection", str(exc), parent=self.dashboard.window)
 
@@ -252,9 +255,37 @@ class WorkstationPanels:
         if self.busy() or self.selection.selected is None:
             return
         selected_account = self.selection.selected
-        selected_minutes = int(self.duration.get())
+        raw_duration = str(self.duration.get()).strip()
+        policy = (
+            CONTINUOUS_POLICY if self.policy_var.get() == "Continuous Read-Only" else LEGACY_POLICY
+        )
+        if raw_duration.isdigit():
+            selected_minutes = int(raw_duration)
+            until_stopped = False
+        else:
+            selected_minutes_opt, until_stopped = policy.parse_choice(raw_duration)
+            selected_minutes = selected_minutes_opt if selected_minutes_opt is not None else 0
+        raw_target = self.target_candles.get().strip()
+        target_eligible: int | None = None
+        if raw_target:
+            try:
+                target_eligible = int(raw_target)
+                if target_eligible <= 0:
+                    raise ValueError
+            except ValueError:
+                self.message = (
+                    "Collection launch refused: Eligible target must be a positive integer."
+                )
+                self.dashboard.state.configure(text=self.message)
+                return
         try:
-            self.dashboard.process.start_collection(selected_account, selected_minutes)
+            self.dashboard.process.start_collection(
+                selected_account,
+                selected_minutes,
+                policy_name=policy.name,
+                until_stopped=until_stopped,
+                target_eligible_candles=target_eligible,
+            )
             self.dashboard.state.configure(
                 text="Extended collection authorized; supervise the console."
             )
@@ -278,7 +309,12 @@ class WorkstationPanels:
             ):
                 try:
                     self.dashboard.process.start_collection(
-                        selected_account, selected_minutes, allow_shortened=True
+                        selected_account,
+                        selected_minutes,
+                        allow_shortened=True,
+                        policy_name=policy.name,
+                        until_stopped=until_stopped,
+                        target_eligible_candles=target_eligible,
                     )
                     self.dashboard.state.configure(
                         text=(
@@ -329,6 +365,9 @@ class WorkstationPanels:
                     )
                 else:
                     self.account_list.set("")
+                sync = getattr(self.dashboard, "sync_account_header", None)
+                if callable(sync):
+                    sync()
                 self.loaded = True
                 self.dashboard.write(
                     self.library_text,
@@ -440,6 +479,7 @@ class WorkstationPanels:
                 + f"{elapsed_label}"
                 + (f"  /  {remaining_label}" if remaining_label else "")
                 + f"\nValid candles: {display_state.get('valid_candles', 0)}   "
+                f"Research eligible: {display_state.get('research_eligible_candles', 0)}   "
                 f"Rejected: {display_state.get('rejected_candles', 0)}"
                 f"   Duplicates: {display_state.get('duplicate_boundaries', 0)}\n"
                 f"Missing boundaries: {display_state.get('missing_boundaries', [])}\n"
@@ -450,8 +490,26 @@ class WorkstationPanels:
                 + f"Storage: {destination}\n"
                 "Source: IQ Option broker quotes · receipt verification in Data Library\n"
                 f"Last completed operation: {self.dashboard.last_session or 'none'}"
+                + self._format_failure_details(display_state.get("failure_details"))
             )
         )
+
+    @staticmethod
+    def _format_failure_details(details: Any) -> str:
+        if not isinstance(details, dict):
+            return ""
+        op = details.get("operation", "unknown")
+        exc_type = details.get("exception_type", "unknown")
+        res = details.get("resource", "unknown")
+        preserved = details.get("preserved_valid_candles", 0)
+        action = details.get("recovery_action", "")
+        text = (
+            f"\nFailure details: operation={op} · error={exc_type} · "
+            f"resource={res} · preserved={preserved} candle(s)"
+        )
+        if action:
+            text += f"\nRecovery: {action}"
+        return text
 
     def overview(self) -> str:
         count = sum(row["valid_candles"] for row in self.rows if row.get("integrity") != "FAILED")

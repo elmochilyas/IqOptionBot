@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import tkinter as tk
@@ -371,10 +372,36 @@ class ModelLaboratoryPanel:
         )
         return phase45_busy or (self.active_future is not None and not self.active_future.done())
 
-    def refresh(self) -> None:
+    def _apply_snapshot_list(
+        self, snapshots: list[ResearchDatasetSnapshot], *, select_snapshot_id: str | None = None
+    ) -> None:
+        self.snapshots = snapshots
+        s_ids = [s.manifest.snapshot_id for s in self.snapshots]
+        self.snapshot_combo["values"] = s_ids
+        self.train_snapshot_combo["values"] = s_ids
+        if select_snapshot_id and select_snapshot_id in s_ids:
+            self.snapshot_combo.set(select_snapshot_id)
+            self._on_snapshot_selected()
+        elif s_ids and self.snapshot_combo.get() not in s_ids:
+            self.snapshot_combo.current(0)
+            self._on_snapshot_selected()
+        if select_snapshot_id and select_snapshot_id in s_ids:
+            self.train_snapshot_combo.set(select_snapshot_id)
+        elif s_ids and self.train_snapshot_combo.get() not in s_ids:
+            self.train_snapshot_combo.current(0)
+
+    def refresh(self, *, select_snapshot_id: str | None = None) -> None:
         """Scan snapshots and models offline via dashboard executor."""
+        self._pending_select_snapshot_id = select_snapshot_id
+        with contextlib.suppress(Exception):
+            snaps = self.manager.list_snapshots()
+            self._apply_snapshot_list(snaps, select_snapshot_id=select_snapshot_id)
         if self.busy():
             return
+        if hasattr(self, "dataset_status_label"):
+            self.dataset_status_label.configure(
+                text=f"Research Snapshots: {len(self.snapshots)} registered · Scanning sources..."
+            )
         self.active_future = self.dashboard.executor.submit(self._read_offline_data)
 
     def _read_offline_data(self) -> dict[str, Any]:
@@ -583,14 +610,11 @@ class ModelLaboratoryPanel:
                 self.dataset_status_label.configure(text=status_msg)
 
                 # Update Comboboxes
-                s_ids = [s.manifest.snapshot_id for s in self.snapshots]
-                self.snapshot_combo["values"] = s_ids
-                self.train_snapshot_combo["values"] = s_ids
-                if s_ids and not self.snapshot_combo.get():
-                    self.snapshot_combo.current(0)
-                    self._on_snapshot_selected()
-                if s_ids and not self.train_snapshot_combo.get():
-                    self.train_snapshot_combo.current(0)
+                self._apply_snapshot_list(
+                    self.snapshots,
+                    select_snapshot_id=getattr(self, "_pending_select_snapshot_id", None),
+                )
+                self._pending_select_snapshot_id = None
 
                 # Update Models Treeview
                 self._update_models_tree(self.candidate_models)
@@ -711,10 +735,35 @@ class ModelLaboratoryPanel:
         if snapshot is None:
             return
         m = snapshot.manifest
+        integrity_ok = snapshot.verify_integrity()
+        from iqoption_research.research.reservations import ReservationError, load_reservations
+
+        try:
+            load_reservations(self.root).assert_development_allowed(
+                m.from_ts, m.to_ts, purpose="DEVELOPMENT", snapshot_id=m.snapshot_id
+            )
+            dev_eligible = "ELIGIBLE (Development)"
+            protection = "R1/R2 Development"
+        except ReservationError:
+            dev_eligible = "BLOCKED FOR DEVELOPMENT (Confirmatory R3)"
+            protection = "PROTECTED CONFIRMATORY (R3)"
+        except Exception:  # noqa: BLE001
+            dev_eligible = "UNKNOWN (Reservation check unavailable)"
+            protection = "UNKNOWN"
+        sufficiency = (
+            "SUFFICIENT (>= 20,000 rows)"
+            if m.total_candles_retained >= 20000
+            else f"INSUFFICIENT FOR STANDALONE TRAINING ({m.total_candles_retained:,} < 20,000 rows)"
+        )
         summary = (
             f"SNAPSHOT SPECIFICATION & AUDIT\n"
             f"{'=' * 65}\n"
             f"Snapshot ID:         {m.snapshot_id}\n"
+            f"Registered:          YES\n"
+            f"Integrity Status:    {'VERIFIED' if integrity_ok else 'FAILED'}\n"
+            f"Development Status:  {dev_eligible}\n"
+            f"Protection Status:   {protection}\n"
+            f"Training Sufficiency:{' '}{sufficiency}\n"
             f"Created At:          {m.created_at_utc}\n"
             f"Dataset Version:     {m.dataset_version}\n"
             f"Symbol / Timeframe:  {m.symbol} / {m.candle_size_seconds}s (M1)\n"
@@ -747,39 +796,61 @@ class ModelLaboratoryPanel:
                     f"... and {len(m.conflicts_quarantined) - 10} more quarantined conflicts.\n"
                 )
 
-        p_dir = self.root / "data" / "partitions"
-        p_files = sorted(p_dir.glob("*.json")) if p_dir.is_dir() else []
-        if p_files:
-            try:
-                part = PartitionManifest.load(p_files[-1])
-                inspected_str = (
-                    "YES (CANNOT BE CERTIFIED UNTOUCHED)"
-                    if part.is_holdout_previously_inspected
-                    else "NO (PRISTINE)"
-                )
-                summary += (
-                    f"\n4-WAY CHRONOLOGICAL PARTITIONS ({part.manifest_id})\n"
-                    f"{'-' * 65}\n"
-                    f"Train (60%):       {part.train_partition.candle_count:,} candles\n"
-                    f"  Range:           {part.train_partition.from_utc[:10]} -> "
-                    f"{part.train_partition.to_utc[:10]}\n"
-                    f"Val (15%):         {part.val_partition.candle_count:,} candles\n"
-                    f"  Range:           {part.val_partition.from_utc[:10]} -> "
-                    f"{part.val_partition.to_utc[:10]}\n"
-                    f"Calibration (10%): {part.calibration_partition.candle_count:,} candles\n"
-                    f"  Range:           {part.calibration_partition.from_utc[:10]} -> "
-                    f"{part.calibration_partition.to_utc[:10]}\n"
-                    f"Test (15%):        {part.protected_test_partition.candle_count:,} candles\n"
-                    f"  Range:           {part.protected_test_partition.from_utc[:10]} -> "
-                    f"{part.protected_test_partition.to_utc[:10]}\n"
-                    f"Purge Lead Bars:   {part.purging_horizon_bars}\n"
-                    f"Embargo Tail Bars: {part.embargo_bars}\n"
-                    f"Prior Inspected:   {inspected_str}\n"
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Failed reading partition manifest: %s", exc)
+        part = self._find_matching_partition_manifest(m)
+        if part is not None:
+            inspected_str = (
+                "YES (CANNOT BE CERTIFIED UNTOUCHED)"
+                if part.is_holdout_previously_inspected
+                else "NO (PRISTINE)"
+            )
+            summary += (
+                f"\n4-WAY CHRONOLOGICAL PARTITIONS ({part.manifest_id})\n"
+                f"{'-' * 65}\n"
+                f"Train (60%):       {part.train_partition.candle_count:,} candles\n"
+                f"  Range:           {part.train_partition.from_utc[:10]} -> "
+                f"{part.train_partition.to_utc[:10]}\n"
+                f"Val (15%):         {part.val_partition.candle_count:,} candles\n"
+                f"  Range:           {part.val_partition.from_utc[:10]} -> "
+                f"{part.val_partition.to_utc[:10]}\n"
+                f"Calibration (10%): {part.calibration_partition.candle_count:,} candles\n"
+                f"  Range:           {part.calibration_partition.from_utc[:10]} -> "
+                f"{part.calibration_partition.to_utc[:10]}\n"
+                f"Test (15%):        {part.protected_test_partition.candle_count:,} candles\n"
+                f"  Range:           {part.protected_test_partition.from_utc[:10]} -> "
+                f"{part.protected_test_partition.to_utc[:10]}\n"
+                f"Purge Lead Bars:   {part.purging_horizon_bars}\n"
+                f"Embargo Tail Bars: {part.embargo_bars}\n"
+                f"Prior Inspected:   {inspected_str}\n"
+            )
+        else:
+            summary += (
+                "\n4-WAY CHRONOLOGICAL PARTITIONS\n"
+                f"{'-' * 65}\n"
+                "No partition registered for this dataset.\n"
+            )
 
         self._write_text(self.dataset_detail_text, summary)
+
+    def _find_matching_partition_manifest(self, snapshot_manifest: Any) -> PartitionManifest | None:
+        """Return the partition manifest bound to the exact snapshot ID and SHA-256."""
+        p_dir = self.root / "data" / "partitions"
+        if not p_dir.is_dir():
+            return None
+        expected_sha = (
+            getattr(snapshot_manifest, "parquet_sha256", None) or snapshot_manifest.sha256_checksum
+        )
+        for p_file in sorted(p_dir.glob("*.json"), reverse=True):
+            try:
+                part = PartitionManifest.load(p_file)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Failed reading partition manifest %s: %s", p_file, exc)
+                continue
+            if (
+                part.snapshot_id == snapshot_manifest.snapshot_id
+                and part.snapshot_sha256 == expected_sha
+            ):
+                return part
+        return None
 
     def _update_models_tree(self, models: list[dict[str, Any]]) -> None:
         for item in self.model_tree.get_children():

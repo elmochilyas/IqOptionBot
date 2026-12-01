@@ -13,24 +13,34 @@ from tkinter import messagebox, ttk
 from typing import TYPE_CHECKING, Any
 
 from iqoption_research.desktop.phase45_panel import Phase45ResearchPanel
+from iqoption_research.desktop.widgets import DataTable
 from iqoption_research.ml.data_audit import DataCoverageReport, audit_market_datasets
 from iqoption_research.ml.experiment_plan import (
     ExperimentPlan,
     build_standard_phase42_experiment_plan,
 )
-from iqoption_research.ml.experiment_runner import ExperimentRunner, ExperimentSuiteSummary
+from iqoption_research.ml.experiment_runner import (
+    DEFAULT_EXPERIMENTS_DIR,
+    ExperimentRunner,
+    ExperimentSuiteSummary,
+)
 from iqoption_research.ml.laboratory import (
     ExperimentConfig,
     ExperimentResult,
     ModelLaboratory,
 )
 from iqoption_research.ml.partitions import PartitionManifest
+from iqoption_research.ml.prediction_evidence import (
+    compute_selective_diagnostics,
+    load_trial_predictions_parquet,
+)
 from iqoption_research.ml.research_engine import (
     HYPOTHESIS_BY_ID,
     HYPOTHESIS_REGISTRY,
     ResearchDecisionReport,
     build_experiment_plan_for_hypothesis,
     evaluate_research_decision,
+    evaluate_trial_from_prediction_evidence,
     payout_from_walk_forward_report,
 )
 from iqoption_research.research.dataset_manager import (
@@ -354,13 +364,57 @@ class ModelLaboratoryPanel:
         self.train_log_text.configure(state="disabled")
 
     def _build_eval_tab(self) -> None:
-        eval_bar = ttk.Frame(self.eval_frame)
-        eval_bar.pack(fill="x", pady=(0, 6))
-
-        self.btn_refresh_models = ttk.Button(
-            eval_bar, text="Refresh Candidate Models", command=self.refresh
+        suite_hdr = ttk.Frame(self.eval_frame)
+        suite_hdr.pack(fill="x", pady=(0, 4))
+        ttk.Label(
+            suite_hdr,
+            text="Hypothesis Suite Results (Walk-Forward):",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        self.suite_combo = ttk.Combobox(suite_hdr, state="readonly", width=40)
+        self.suite_combo.pack(side="left", padx=(0, 8))
+        self.suite_combo.bind("<<ComboboxSelected>>", self._on_suite_selected)
+        ttk.Button(suite_hdr, text="Refresh Suites", command=self._refresh_suite_list).pack(
+            side="left", padx=(0, 8)
         )
-        self.btn_refresh_models.pack(side="left", padx=(0, 8))
+        self.btn_refresh_models = ttk.Button(
+            suite_hdr, text="Refresh Legacy Models", command=self.refresh
+        )
+        self.btn_refresh_models.pack(side="left")
+
+        self._suite_summaries_by_id: dict[str, dict[str, Any]] = {}
+        self.suite_results_table = DataTable(
+            self.eval_frame,
+            columns=[
+                ("model_family", "Model", 130),
+                ("feature_preset", "Feature Preset", 170),
+                ("horizon", "Horizon", 60),
+                ("calibration", "Calib", 70),
+                ("auc", "AUC", 65),
+                ("accuracy", "Accuracy", 75),
+                ("brier", "Brier", 65),
+                ("accepted", "Accepted", 75),
+                ("coverage", "Coverage", 75),
+                ("ev_85", "EV@0.85", 75),
+                ("stats_status", "Statistical Evidence", 145),
+                ("decision", "Decision", 160),
+            ],
+            searchable=False,
+            show_count=False,
+            row_height=22,
+            height=5,
+            horizontal_scroll=True,
+            empty_title="No hypothesis suite results recorded",
+            empty_hint="Run a staged hypothesis suite from Experiment Runner to inspect walk-forward results.",
+            on_select=self._on_suite_trial_selected,
+        )
+        self.suite_results_table.pack(fill="x", pady=(0, 6))
+
+        ttk.Label(
+            self.eval_frame,
+            text="Legacy Frozen Candidate Models (Phase 38-42 Registry):",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(2, 2))
 
         columns = (
             "model_id",
@@ -372,7 +426,7 @@ class ModelLaboratoryPanel:
             "verdict",
             "ece",
         )
-        self.model_tree = ttk.Treeview(self.eval_frame, columns=columns, show="headings", height=6)
+        self.model_tree = ttk.Treeview(self.eval_frame, columns=columns, show="headings", height=4)
         self.model_tree.heading("model_id", text="Candidate Model ID")
         self.model_tree.heading("family", text="Model Family")
         self.model_tree.heading("status", text="Integrity Status")
@@ -415,6 +469,7 @@ class ModelLaboratoryPanel:
         self.eval_detail_text.configure(state="disabled")
 
         # Initial offline refresh
+        self._refresh_suite_list()
         self.refresh()
 
     def _write_text(self, widget: tk.Text, text: str) -> None:
@@ -1381,7 +1436,17 @@ class ModelLaboratoryPanel:
 
     def _update_candidate_review_from_suite(self, summary: ExperimentSuiteSummary) -> None:
         self._last_suite_summary = summary
+        self._refresh_suite_list(select_suite_id=summary.suite_id)
         decisions: list[tuple[str, ResearchDecisionReport]] = []
+        non_baseline_count = sum(
+            1
+            for r in summary.reports
+            if r.model_family
+            not in ("majority_class", "seeded_random", "rule_based_momentum", "rule_based_reversal")
+        )
+        n_hyp = max(1, non_baseline_count)
+        suite_dir = self.root / DEFAULT_EXPERIMENTS_DIR / summary.suite_id
+
         lines = [
             f"CANDIDATE REVIEW — SUITE {summary.suite_id}",
             f"Snapshot: {summary.snapshot_id}  |  Partition: {summary.partition_manifest_id}",
@@ -1391,16 +1456,45 @@ class ModelLaboratoryPanel:
             "",
         ]
         for rep in summary.reports:
-            payout = payout_from_walk_forward_report(rep)
-            dec = evaluate_research_decision(rep, payout=payout)
+            pq_path = suite_dir / "predictions" / f"{rep.trial_id}.parquet"
+            paired = None
+            if pq_path.is_file():
+                try:
+                    df, _ = load_trial_predictions_parquet(pq_path)
+                    payout, paired, dec = evaluate_trial_from_prediction_evidence(
+                        rep, df, n_hypotheses=n_hyp
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    payout = payout_from_walk_forward_report(rep)
+                    dec = evaluate_research_decision(rep, payout=payout, paired=None)
+                    lines.append(f"  [Warning] Prediction artifact verification failed: {exc}")
+            else:
+                payout = payout_from_walk_forward_report(rep)
+                dec = evaluate_research_decision(rep, payout=payout, paired=None)
+
             decisions.append((rep.trial_id, dec))
+            acc_str = (
+                f"{rep.pooled_decisive_accuracy:.2%}"
+                if rep.pooled_decisive_accuracy is not None
+                else "N/A"
+            )
+            ev_str = (
+                f"{payout.expected_value_per_signal:+.4f}"
+                if payout.expected_value_per_signal is not None
+                else "N/A"
+            )
+            holm_str = (
+                f"p_holm={paired.holm_adjusted_p:.4f}"
+                if (paired is not None and paired.holm_adjusted_p is not None)
+                else "N/A"
+            )
             lines.append(
                 f"Trial: {rep.trial_id} ({rep.model_family}) -> DECISION: {dec.decision.value}"
             )
             lines.append(
-                f"  Acc={rep.pooled_decisive_accuracy} | Brier={rep.pooled_brier_score:.4f} | "
-                f"ECE={rep.pooled_ece:.4f} | EV@0.85={rep.hypothetical_expectancy_85} | "
-                f"Accepted={rep.total_selected_samples}"
+                f"  Acc={acc_str} | Brier={rep.pooled_brier_score:.4f} | "
+                f"ECE={rep.pooled_ece:.4f} | EV@0.85={ev_str} | "
+                f"Accepted={rep.total_selected_samples} | {holm_str}"
             )
             for gate, passed in dec.gate_results.items():
                 lines.append(f"    [{'PASS' if passed else 'FAIL'}] {gate}")
@@ -1410,3 +1504,169 @@ class ModelLaboratoryPanel:
 
         self._last_decisions = decisions
         self._write_text(self.candidate_review_text, "\n".join(lines))
+
+    def _refresh_suite_list(self, select_suite_id: str | None = None) -> None:
+        exp_dir = self.root / DEFAULT_EXPERIMENTS_DIR
+        self._suite_summaries_by_id.clear()
+        if exp_dir.is_dir():
+            for summary_file in sorted(exp_dir.glob("suite_*/summary.json"), reverse=True):
+                try:
+                    data = json.loads(summary_file.read_text(encoding="utf-8"))
+                    sid = str(data.get("suite_id") or summary_file.parent.name)
+                    self._suite_summaries_by_id[sid] = data
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Skipping unreadable suite summary %s: %s", summary_file, exc)
+
+        ids = list(self._suite_summaries_by_id.keys())
+        self.suite_combo.configure(values=ids)
+        target = (
+            select_suite_id
+            if select_suite_id in self._suite_summaries_by_id
+            else (ids[0] if ids else "")
+        )
+        if target:
+            self.suite_combo.set(target)
+            self._on_suite_selected()
+        else:
+            self.suite_combo.set("")
+            self.suite_results_table.set_rows([])
+
+    def _on_suite_selected(self, _event: object = None) -> None:
+        sid = self.suite_combo.get().strip()
+        data = self._suite_summaries_by_id.get(sid)
+        if not data:
+            self.suite_results_table.set_rows([])
+            return
+
+        suite_dir = self.root / DEFAULT_EXPERIMENTS_DIR / sid
+        reports = data.get("reports", [])
+        n_non_base = max(
+            1,
+            sum(
+                1
+                for r in reports
+                if r.get("model_family")
+                not in (
+                    "majority_class",
+                    "seeded_random",
+                    "rule_based_momentum",
+                    "rule_based_reversal",
+                )
+            ),
+        )
+        rows: list[dict[str, Any]] = []
+        for r in reports:
+            tid = str(r.get("trial_id", ""))
+            pq_path = suite_dir / "predictions" / f"{tid}.parquet"
+            auc_str = "N/A"
+            stats_status = "No Prediction File"
+            decision_str = str(r.get("research_disposition") or "NO_DEMONSTRATED_EDGE")
+
+            if pq_path.is_file():
+                try:
+                    df, _ = load_trial_predictions_parquet(pq_path)
+                    diag = compute_selective_diagnostics(df)
+                    auc_str = f"{diag.roc_auc:.4f}" if diag.roc_auc is not None else "N/A"
+                    stats_status = "Paired Evidence Ready"
+                    if (
+                        self._last_suite_summary is not None
+                        and self._last_suite_summary.suite_id == sid
+                    ):
+                        match_dec = next(
+                            (d for t_id, d in self._last_decisions if t_id == tid), None
+                        )
+                        if match_dec is not None:
+                            decision_str = match_dec.decision.value
+                    elif int(r.get("total_selected_samples", 0)) < 200:
+                        decision_str = "INSUFFICIENT_EVIDENCE"
+                    else:
+                        decision_str = "NO_DEMONSTRATED_EDGE"
+                except Exception:  # noqa: BLE001
+                    stats_status = "Corrupt Prediction File"
+            elif int(r.get("total_selected_samples", 0)) < 200:
+                decision_str = "INSUFFICIENT_EVIDENCE"
+
+            acc_val = r.get("pooled_decisive_accuracy")
+            ev_val = r.get("hypothetical_expectancy_85")
+            rows.append({
+                "suite_id": sid,
+                "trial_id": tid,
+                "model_family": str(r.get("model_family", "N/A")),
+                "feature_preset": str(r.get("feature_set", "N/A")),
+                "horizon": f"H{r.get('target_horizon_bars', '?')}",
+                "calibration": str(r.get("calibration_method", "N/A")),
+                "auc": auc_str,
+                "accuracy": f"{acc_val:.2%}" if isinstance(acc_val, (int, float)) else "N/A",
+                "brier": f"{r['pooled_brier_score']:.4f}"
+                if isinstance(r.get("pooled_brier_score"), (int, float))
+                else "N/A",
+                "accepted": f"{int(r.get('total_selected_samples', 0)):,}",
+                "coverage": f"{r['pooled_coverage']:.2%}"
+                if isinstance(r.get("pooled_coverage"), (int, float))
+                else "N/A",
+                "ev_85": f"{ev_val:+.4f}" if isinstance(ev_val, (int, float)) else "N/A",
+                "stats_status": stats_status,
+                "decision": decision_str,
+                "_n_hyp": n_non_base,
+            })
+
+        self.suite_results_table.set_rows(rows)
+        if rows:
+            self.suite_results_table.select_row("trial_id", rows[0]["trial_id"])
+
+    def _on_suite_trial_selected(self, row: dict[str, Any]) -> None:
+        sid = str(row.get("suite_id", ""))
+        tid = str(row.get("trial_id", ""))
+        pq_path = self.root / DEFAULT_EXPERIMENTS_DIR / sid / "predictions" / f"{tid}.parquet"
+        if not pq_path.is_file():
+            self._write_text(
+                self.eval_detail_text,
+                f"Suite: {sid}  |  Trial: {tid}\n"
+                f"Model: {row.get('model_family')}  |  Preset: {row.get('feature_preset')}  |  "
+                f"Horizon: {row.get('horizon')}\n"
+                f"Accuracy: {row.get('accuracy')}  |  Accepted: {row.get('accepted')}  |  "
+                f"EV@0.85: {row.get('ev_85')}\n\n"
+                "Prediction artifact not persisted for this historical suite (not reconstructed).",
+            )
+            return
+
+        try:
+            df, manifest = load_trial_predictions_parquet(pq_path)
+            diag = compute_selective_diagnostics(df)
+        except Exception as exc:  # noqa: BLE001
+            self._write_text(self.eval_detail_text, f"Failed loading prediction diagnostics: {exc}")
+            return
+
+        lines = [
+            f"SELECTIVE SIGNAL DIAGNOSTICS — {tid} (Suite {sid})",
+            f"Snapshot: {manifest.get('snapshot_id')}  |  Partition: {manifest.get('partition_manifest_id')}",
+            f"Observations: {diag.total_observations:,} total ({diag.accepted_count:,} accepted, "
+            f"{diag.abstained_count:,} abstained, coverage {diag.coverage:.2%})",
+            f"AUC: {f'{diag.roc_auc:.4f}' if diag.roc_auc is not None else 'N/A'}  |  "
+            f"Wins/Losses/Ties: {diag.wins}/{diag.losses}/{diag.ties}  |  "
+            f"Matched Baseline Acc: {f'{diag.matched_baseline_accuracy:.2%}' if diag.matched_baseline_accuracy is not None else 'N/A'}",
+            f"Simulated Net Return (@0.85): {diag.simulated_net_return:+.2f}  |  "
+            f"Max Drawdown: {diag.max_drawdown:.2f}  |  Max Consec Losses: {diag.max_consecutive_losses}  |  "
+            f"Top Day Profit Share: {f'{diag.top_day_profit_share:.1%}' if diag.top_day_profit_share is not None else 'N/A'}",
+            f"Confidence Quantiles: { {k: round(v, 4) for k, v in diag.confidence_quantiles.items()} }",
+            "",
+            "--- By Chronological Fold ---",
+        ]
+        for f in diag.by_fold:
+            acc_s = f"{f['accuracy']:.2%}" if f["accuracy"] is not None else "N/A"
+            ev_s = f"{f['ev']:+.4f}" if f["ev"] is not None else "N/A"
+            lines.append(
+                f"  Fold {f['group']}: accepted={f['accepted']}/{f['total']}  wins={f['wins']}  acc={acc_s}  ev={ev_s}"
+            )
+        lines.append("\n--- By UTC Session (Exploratory Only) ---")
+        for s in diag.by_session:
+            acc_s = f"{s['accuracy']:.2%}" if s["accuracy"] is not None else "N/A"
+            lines.append(f"  {s['group']:<20}: accepted={s['accepted']}/{s['total']}  acc={acc_s}")
+        lines.append("\n--- By Causal Market Regime (Exploratory Only) ---")
+        for reg in diag.by_regime[:8]:
+            acc_s = f"{reg['accuracy']:.2%}" if reg["accuracy"] is not None else "N/A"
+            lines.append(
+                f"  {reg['group']:<32}: accepted={reg['accepted']}/{reg['total']}  acc={acc_s}"
+            )
+        lines.append(f"\n{diag.disclaimer}")
+        self._write_text(self.eval_detail_text, "\n".join(lines))

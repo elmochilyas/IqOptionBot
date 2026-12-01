@@ -883,19 +883,22 @@ class AsyncIQOption:
         active_id: int,
         endtime: int,
         size: int = 60,
-        count: int = 10,
+        count: int = 20,
     ) -> dict[str, Any]:
-        """Bounded read-only M1 availability probe for a candidate regular-market instrument."""
+        """Bounded read-only M1 availability probe for EURUSD (1) and discovered IDs (1861/1862/1865/1867)."""
+        from iqoption_research.connectors.iqoption.protocol import (
+            DIAGNOSTIC_PROBE_ACTIVE_IDS,
+            DIAGNOSTIC_PROBE_MAX_COUNT,
+        )
+        from iqoption_research.market_data.instrument_discovery import summarize_probe_candles
+
         self.assert_read_only()
         ws = self._ws
         if ws is None or not ws.is_authenticated:
             raise ConnectionError("Client must be connected and authenticated before probing.")
 
-        bounded_count = max(1, min(int(count), 20))
-        if (
-            active_id not in self._config.spot_allowed_active_ids
-            or size not in self._config.spot_allowed_timeframes
-        ):
+        bounded_count = max(1, min(int(count), DIAGNOSTIC_PROBE_MAX_COUNT))
+        if active_id not in DIAGNOSTIC_PROBE_ACTIVE_IDS or size != 60:
             return {
                 "symbol": symbol,
                 "active_id": int(active_id),
@@ -903,29 +906,113 @@ class AsyncIQOption:
                 "status": "BLOCKED_ALLOWLIST",
                 "candle_availability_verified": False,
                 "reason": (
-                    f"active_id={active_id} size={size} is outside spot_allowed_active_ids="
-                    f"{self._config.spot_allowed_active_ids}. Verify discovery metadata first "
-                    "and update allowlist before probing/backfilling."
+                    f"active_id={active_id} size={size} is outside bounded diagnostic probe scope "
+                    f"(active_ids={DIAGNOSTIC_PROBE_ACTIVE_IDS}, size=60)."
                 ),
             }
 
         req_id = f"probe-{next(self._request_counter)}"
-        inner = build_get_candles_frame(int(active_id), int(size), int(endtime), bounded_count)
-        response = await ws.send_and_wait(
-            "sendMessage",
-            inner,
-            request_id=req_id,
-            timeout=self._config.request_timeout,
+        inner = build_get_candles_frame(int(active_id), 60, int(endtime), bounded_count)
+        try:
+            response = await ws.send_and_wait(
+                "sendMessage",
+                inner,
+                request_id=req_id,
+                timeout=self._config.request_timeout,
+                diagnostic_probe=True,
+            )
+            msg_payload = response.get("msg") if isinstance(response, dict) else None
+            env_active_id = (
+                int(msg_payload["active_id"])
+                if isinstance(msg_payload, dict) and msg_payload.get("active_id") is not None
+                else None
+            )
+            raw_candles = self._extract_candles(response)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "symbol": symbol,
+                "active_id": int(active_id),
+                "size": 60,
+                "status": "PROBE_ERROR",
+                "candle_availability_verified": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "raw_candles": [],
+            }
+
+        summary = summarize_probe_candles(
+            raw_candles,
+            requested_active_id=int(active_id),
+            envelope_active_id=env_active_id,
         )
-        raw_candles = self._extract_candles(response)
-        timestamps = [int(c["from"]) for c in raw_candles if "from" in c]
         return {
             "symbol": symbol,
             "active_id": int(active_id),
-            "size": int(size),
+            "size": 60,
             "status": "VERIFIED_AVAILABLE" if raw_candles else "NO_CANDLES_RETURNED",
             "candle_availability_verified": bool(raw_candles),
-            "returned_count": len(raw_candles),
-            "min_from_ts": min(timestamps) if timestamps else None,
-            "max_from_ts": max(timestamps) if timestamps else None,
+            **summary,
+            "raw_candles": list(raw_candles),
+        }
+
+    async def run_bounded_discovery_probes(
+        self,
+        *,
+        r1_start_ts: int,
+        r1_end_ts: int,
+        count: int = 20,
+    ) -> dict[str, Any]:
+        """Run bounded M1 probes for EURUSD (1 vs 1861) and GBPUSD/USDJPY/EURGBP (1867/1865/1862)."""
+        from iqoption_research.market_data.instrument_discovery import (
+            DISCOVERED_REGULAR_PROBE_TARGETS,
+            compare_probe_candle_series,
+        )
+
+        self.assert_read_only()
+        bounded_count = max(1, min(int(count), 20))
+        start_probe_end = int(r1_start_ts) + bounded_count * 60
+        end_probe_end = int(r1_end_ts)
+
+        ref_end = await self.probe_candle_availability(
+            symbol="EURUSD_SPOT_REF", active_id=1, endtime=end_probe_end, count=bounded_count
+        )
+        op_end = await self.probe_candle_availability(
+            symbol="EURUSD_OP", active_id=1861, endtime=end_probe_end, count=bounded_count
+        )
+        eur_comparison = compare_probe_candle_series(
+            ref_end.get("raw_candles", []), op_end.get("raw_candles", [])
+        )
+
+        asset_probes: dict[str, dict[str, Any]] = {}
+        for label, aid in DISCOVERED_REGULAR_PROBE_TARGETS.items():
+            p_start = await self.probe_candle_availability(
+                symbol=label, active_id=aid, endtime=start_probe_end, count=bounded_count
+            )
+            p_end = await self.probe_candle_availability(
+                symbol=label, active_id=aid, endtime=end_probe_end, count=bounded_count
+            )
+            p_start_clean = {k: v for k, v in p_start.items() if k != "raw_candles"}
+            p_end_clean = {k: v for k, v in p_end.items() if k != "raw_candles"}
+            asset_probes[label] = {
+                "active_id": aid,
+                "r1_start_probe": p_start_clean,
+                "r1_end_probe": p_end_clean,
+            }
+
+        ref_clean = {k: v for k, v in ref_end.items() if k != "raw_candles"}
+        op_clean = {k: v for k, v in op_end.items() if k != "raw_candles"}
+        return {
+            "probed_at_utc": datetime.now(UTC).isoformat(),
+            "r1_start_ts": int(r1_start_ts),
+            "r1_end_ts": int(r1_end_ts),
+            "count_per_request": bounded_count,
+            "eurusd_reference_vs_op_1861": {
+                "reference_id_1": ref_clean,
+                "discovered_id_1861": op_clean,
+                "comparison": eur_comparison,
+            },
+            "discovered_regular_assets": asset_probes,
+            "note": (
+                "Diagnostic probes only (<=20 M1 bars/request). Does not register instruments, "
+                "enable bulk collection, or treat precision as verified pip_size."
+            ),
         }

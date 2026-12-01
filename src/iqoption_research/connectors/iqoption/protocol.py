@@ -484,6 +484,47 @@ def validate_outgoing_frame(frame: dict[str, Any]) -> None:
 
 SPOT_ALLOWED_ACTIVE_IDS: Final[tuple[int, ...]] = (1,)
 SPOT_ALLOWED_TIMEFRAMES: Final[tuple[int, ...]] = (60, 300, 900)
+DIAGNOSTIC_PROBE_ACTIVE_IDS: Final[tuple[int, ...]] = (1, 1861, 1862, 1865, 1867)
+DIAGNOSTIC_PROBE_MAX_COUNT: Final[int] = 20
+
+
+def validate_diagnostic_candle_probe_frame(
+    frame: dict[str, Any],
+    *,
+    authenticated: bool,
+) -> None:
+    """Strict allowlist for bounded (<=20 M1 bars) diagnostic candle availability probes.
+
+    Permits only EURUSD reference (1) and the exact discovered regular-market
+    options IDs (1861, 1862, 1865, 1867) for M1 (60s) probes with 1 <= count <= 20.
+    Never used for bulk collection or unrestricted active-ID expansion.
+    """
+    validate_outgoing_frame(frame)
+    if not authenticated:
+        raise TradingNotAllowedError("Diagnostic probe requires authenticated read-only session")
+    if frame.get("name") != "sendMessage":
+        raise TradingNotAllowedError("Diagnostic probe permits only sendMessage get-candles")
+    msg = frame.get("msg")
+    if (
+        not isinstance(msg, dict)
+        or msg.get("name") != MSG_GET_CANDLES
+        or msg.get("version") != "2.0"
+    ):
+        raise TradingNotAllowedError("Diagnostic probe permits only get-candles v2.0")
+    body = msg.get("body")
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"active_id", "size", "count", "to"}
+        or not all(type(value) is int for value in body.values())
+        or body["active_id"] not in DIAGNOSTIC_PROBE_ACTIVE_IDS
+        or body["size"] != 60
+        or not (1 <= body["count"] <= DIAGNOSTIC_PROBE_MAX_COUNT)
+        or body["to"] <= 0
+    ):
+        raise TradingNotAllowedError(
+            "Frame outside bounded diagnostic probe scope "
+            f"(active_ids={DIAGNOSTIC_PROBE_ACTIVE_IDS}, size=60, 1<=count<={DIAGNOSTIC_PROBE_MAX_COUNT})"
+        )
 
 
 def validate_spot_market_data_frame(

@@ -354,7 +354,14 @@ class CollectionCenterPanel:
             command=self._probe_m1_availability,
             width=20,
         )
-        self.btn_probe_m1.pack(side="left")
+        self.btn_probe_m1.pack(side="left", padx=(0, 6))
+        self.btn_bounded_probes = ttk.Button(
+            disc_frame,
+            text="Run Bounded Discovery Probes",
+            command=self._run_bounded_discovery_probes,
+            width=26,
+        )
+        self.btn_bounded_probes.pack(side="left")
 
     def _make_preset_handler(self, days: int) -> Callable[[], None]:
         return lambda: self._apply_preset(days)
@@ -1406,6 +1413,87 @@ class CollectionCenterPanel:
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
                 self._dispatch_to_ui(lambda: self._log(f"M1 Probe failed: {err}"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_bounded_discovery_probes(self) -> None:
+        """Operator-initiated bounded (<=20 bars) probes for 1 vs 1861 and 1867/1865/1862."""
+        selected_account_label = self.combo_account.get()
+        selected_account_id = self._accounts_map.get(selected_account_label)
+        if not selected_account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Select an authorized broker account before running bounded discovery probes.",
+            )
+            return
+        from iqoption_research.market_data.sessions import parse_explicit_utc_datetime
+
+        try:
+            r1_start_ts = int(
+                parse_explicit_utc_datetime(self.entry_start_utc.get().strip()).timestamp()
+            )
+            r1_end_ts = int(
+                parse_explicit_utc_datetime(self.entry_end_utc.get().strip()).timestamp()
+            )
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Invalid UTC Range", f"Enter valid Start/End UTC ISO dates: {exc}")
+            return
+
+        if not messagebox.askyesno(
+            "Confirm Bounded Diagnostic Probes",
+            "Run read-only 20-bar M1 probes for EURUSD ref (1) vs EURUSD_OP (1861), "
+            "GBPUSD (1867), USDJPY (1865), and EURGBP (1862) near R1 start/end?\n"
+            "No bulk collection, no orders, no balance switching, and no auto-registration.",
+        ):
+            return
+
+        self._log("Starting bounded diagnostic probes (1 vs 1861 and 1867/1865/1862)...")
+
+        def _worker() -> None:
+            import asyncio
+
+            from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+            from iqoption_research.market_data.instrument_discovery import save_discovery_evidence
+
+            async def _run() -> tuple[dict[str, Any], Path]:
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True, account_id=selected_account_id
+                )
+                try:
+                    res = await client.run_bounded_discovery_probes(
+                        r1_start_ts=r1_start_ts, r1_end_ts=r1_end_ts, count=20
+                    )
+                    out = save_discovery_evidence(
+                        self.coordinator.repo_root, res, prefix="probe_comparison"
+                    )
+                    return res, out
+                finally:
+                    await cleanup()
+
+            try:
+                res, out_path = asyncio.run(_run())
+
+                def _done() -> None:
+                    comp = res["eurusd_reference_vs_op_1861"]["comparison"]
+                    self._log(
+                        f"EURUSD 1 vs 1861: overlap={comp['overlapping_timestamps']} "
+                        f"identical={comp['streams_identical_on_overlap']} "
+                        f"max_diff={comp['max_ohlc_abs_diff']}"
+                    )
+                    for lbl, info in res["discovered_regular_assets"].items():
+                        s_st = info["r1_start_probe"]["status"]
+                        s_cnt = info["r1_start_probe"].get("returned_count", 0)
+                        e_st = info["r1_end_probe"]["status"]
+                        e_cnt = info["r1_end_probe"].get("returned_count", 0)
+                        self._log(
+                            f"  {lbl} (id={info['active_id']}): start={s_st} ({s_cnt}), end={e_st} ({e_cnt})"
+                        )
+                    self._log(f"Probe comparison saved (sanitized): {out_path}")
+
+                self._dispatch_to_ui(_done)
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+                self._dispatch_to_ui(lambda: self._log(f"Bounded probes failed: {err}"))
 
         threading.Thread(target=_worker, daemon=True).start()
 

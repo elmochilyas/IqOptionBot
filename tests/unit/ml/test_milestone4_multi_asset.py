@@ -470,3 +470,110 @@ def test_instrument_discovery_protocol_sanitization_and_probe_allowlist(tmp_path
     assert "token" not in saved_doc
     assert "balances" not in saved_doc
     assert len(saved_doc["instruments"]) == 5
+
+
+def test_bounded_diagnostic_probe_allowlist_and_comparison() -> None:
+    from iqoption_research.connectors.iqoption.exceptions import TradingNotAllowedError
+    from iqoption_research.connectors.iqoption.protocol import (
+        SPOT_ALLOWED_ACTIVE_IDS,
+        validate_diagnostic_candle_probe_frame,
+        validate_spot_market_data_frame,
+    )
+    from iqoption_research.market_data.instrument_discovery import (
+        compare_probe_candle_series,
+        summarize_probe_candles,
+    )
+    from iqoption_research.market_data.instruments import SUPPORTED_INSTRUMENTS
+
+    # Spot allowlist and registry remain untouched
+    assert SPOT_ALLOWED_ACTIVE_IDS == (1,)
+    assert set(SUPPORTED_INSTRUMENTS.keys()) == {"EURUSD", "EURUSD_OTC"}
+
+    for aid in (1, 1861, 1862, 1865, 1867):
+        frame = {
+            "name": "sendMessage",
+            "msg": {
+                "name": "get-candles",
+                "version": "2.0",
+                "body": {"active_id": aid, "size": 60, "count": 20, "to": 1790000000},
+            },
+            "request_id": f"probe-{aid}",
+        }
+        validate_diagnostic_candle_probe_frame(frame, authenticated=True)
+        if aid != 1:
+            with pytest.raises(TradingNotAllowedError):
+                validate_spot_market_data_frame(frame, authenticated=True)
+
+    # Reject count > 20, size != 60, or OTC/unapproved IDs
+    with pytest.raises(TradingNotAllowedError):
+        validate_diagnostic_candle_probe_frame(
+            {
+                "name": "sendMessage",
+                "msg": {
+                    "name": "get-candles",
+                    "version": "2.0",
+                    "body": {"active_id": 1861, "size": 60, "count": 21, "to": 1790000000},
+                },
+            },
+            authenticated=True,
+        )
+    with pytest.raises(TradingNotAllowedError):
+        validate_diagnostic_candle_probe_frame(
+            {
+                "name": "sendMessage",
+                "msg": {
+                    "name": "get-candles",
+                    "version": "2.0",
+                    "body": {"active_id": 76, "size": 60, "count": 10, "to": 1790000000},
+                },
+            },
+            authenticated=True,
+        )
+
+    c_ref = [
+        {
+            "from": 1790000000,
+            "to": 1790000060,
+            "open": 1.10001,
+            "max": 1.10025,
+            "min": 1.09995,
+            "close": 1.10015,
+            "volume": 12,
+        },
+        {
+            "from": 1790000060,
+            "to": 1790000120,
+            "open": 1.10015,
+            "max": 1.10030,
+            "min": 1.10005,
+            "close": 1.10020,
+            "volume": 14,
+        },
+    ]
+    c_op_diff = [
+        {
+            "from": 1790000000,
+            "to": 1790000060,
+            "open": 1.100015,
+            "max": 1.100255,
+            "min": 1.099955,
+            "close": 1.100155,
+            "volume": 12,
+        },
+        {
+            "from": 1790000060,
+            "to": 1790000120,
+            "open": 1.100155,
+            "max": 1.100305,
+            "min": 1.100055,
+            "close": 1.100205,
+            "volume": 14,
+        },
+    ]
+    summ = summarize_probe_candles(c_op_diff, requested_active_id=1861, envelope_active_id=1861)
+    assert summ["observed_price_precision"] == 6
+    assert summ["volume_present_count"] == 2
+    comp = compare_probe_candle_series(c_ref, c_op_diff)
+    assert comp["overlapping_timestamps"] == 2
+    assert comp["streams_identical_on_overlap"] is False
+    assert comp["max_ohlc_abs_diff"] == pytest.approx(5e-6, abs=1e-9)

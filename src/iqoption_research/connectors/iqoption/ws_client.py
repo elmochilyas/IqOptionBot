@@ -48,6 +48,7 @@ from iqoption_research.connectors.iqoption.protocol import (
     decode_frame,
     encode_frame,
     parse_authenticated,
+    validate_diagnostic_candle_probe_frame,
     validate_outgoing_frame,
     validate_spot_market_data_frame,
     validate_timing_frame,
@@ -845,6 +846,7 @@ class IQOptionWebSocketClient:
         *,
         request_id: str,
         timeout: float | None = None,
+        diagnostic_probe: bool = False,
     ) -> dict[str, Any]:
         """Send a request frame and await the correlated response."""
         if self._ws is None:
@@ -869,7 +871,10 @@ class IQOptionWebSocketClient:
                     self._timing_recorder.record_request_sent(
                         request_id, name, time.perf_counter_ns()
                     )
-            await self._send_raw({"name": name, "msg": msg, "request_id": request_id})
+            await self._send_raw(
+                {"name": name, "msg": msg, "request_id": request_id},
+                diagnostic_probe=diagnostic_probe,
+            )
             return await asyncio.wait_for(future, timeout=timeout)
         except TimeoutError as exc:
             raise RequestTimeoutError(
@@ -915,11 +920,13 @@ class IQOptionWebSocketClient:
 
     # ----- internals -----
 
-    async def _send_raw(self, payload: dict[str, Any]) -> None:
+    async def _send_raw(self, payload: dict[str, Any], *, diagnostic_probe: bool = False) -> None:
         if self._ws is None:
             raise ConnectionError("Not connected")
         async with self._send_lock:
-            if self._config.spot_market_data_only:
+            if diagnostic_probe:
+                validate_diagnostic_candle_probe_frame(payload, authenticated=self.is_authenticated)
+            elif self._config.spot_market_data_only:
                 validate_spot_market_data_frame(
                     payload,
                     authenticated=self.is_authenticated,

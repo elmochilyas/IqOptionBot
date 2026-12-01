@@ -390,3 +390,83 @@ def save_discovery_evidence(
     sanitized = _sanitize_payload(payload)
     out_path.write_text(json.dumps(sanitized, indent=2), encoding="utf-8")
     return out_path
+
+
+DISCOVERED_REGULAR_PROBE_TARGETS: Final[dict[str, int]] = {
+    "EURUSD_OP": 1861,
+    "EURGBP_OP": 1862,
+    "USDJPY_OP": 1865,
+    "GBPUSD_OP": 1867,
+}
+
+
+def _observed_decimal_precision(raw_candles: Sequence[dict[str, Any]]) -> int | None:
+    max_dec = 0
+    found = False
+    for c in raw_candles:
+        for key in ("open", "max", "min", "close"):
+            val = c.get(key)
+            if isinstance(val, (int, float)):
+                found = True
+                s = f"{val:.10f}".rstrip("0").rstrip(".")
+                if "." in s:
+                    max_dec = max(max_dec, len(s.split(".")[1]))
+    return max_dec if found else None
+
+
+def summarize_probe_candles(
+    raw_candles: Sequence[dict[str, Any]],
+    *,
+    requested_active_id: int,
+    envelope_active_id: int | None = None,
+) -> dict[str, Any]:
+    """Summarize returned probe candles without mutating any registry or dataset."""
+    timestamps = [int(c["from"]) for c in raw_candles if "from" in c]
+    to_timestamps = [int(c["to"]) for c in raw_candles if "to" in c]
+    vol_values = [c.get("volume") for c in raw_candles if c.get("volume") is not None]
+    return {
+        "requested_active_id": int(requested_active_id),
+        "envelope_active_id": envelope_active_id,
+        "returned_count": len(raw_candles),
+        "min_from_ts": min(timestamps) if timestamps else None,
+        "max_from_ts": max(timestamps) if timestamps else None,
+        "min_to_ts": min(to_timestamps) if to_timestamps else None,
+        "max_to_ts": max(to_timestamps) if to_timestamps else None,
+        "observed_price_precision": _observed_decimal_precision(raw_candles),
+        "volume_present_count": len(vol_values),
+        "volume_sample": [int(v) if isinstance(v, (int, float)) else v for v in vol_values[:5]],
+    }
+
+
+def compare_probe_candle_series(
+    ref_candles: Sequence[dict[str, Any]],
+    cand_candles: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare EURUSD reference (active_id=1) vs discovered EURUSD_OP (1861) probe candles."""
+    ref_by_ts = {int(c["from"]): c for c in ref_candles if "from" in c}
+    cand_by_ts = {int(c["from"]): c for c in cand_candles if "from" in c}
+    common_ts = sorted(set(ref_by_ts) & set(cand_by_ts))
+
+    max_ohlc_abs_diff = 0.0
+    exact_ohlc_matches = 0
+    for ts in common_ts:
+        rc = ref_by_ts[ts]
+        cc = cand_by_ts[ts]
+        diffs = [
+            abs(float(rc[k]) - float(cc[k]))
+            for k in ("open", "max", "min", "close")
+            if k in rc and k in cc
+        ]
+        bar_diff = max(diffs) if diffs else 0.0
+        max_ohlc_abs_diff = max(max_ohlc_abs_diff, bar_diff)
+        if bar_diff <= 1e-8:
+            exact_ohlc_matches += 1
+
+    return {
+        "ref_count": len(ref_candles),
+        "cand_count": len(cand_candles),
+        "overlapping_timestamps": len(common_ts),
+        "exact_ohlc_matches": exact_ohlc_matches,
+        "max_ohlc_abs_diff": max_ohlc_abs_diff if common_ts else None,
+        "streams_identical_on_overlap": bool(common_ts and exact_ohlc_matches == len(common_ts)),
+    }

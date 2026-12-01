@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Final
 
 from iqoption_research.connectors.iqoption.exceptions import UnsupportedInstrumentError
 from iqoption_research.market_data.collection_engine import (
@@ -18,6 +18,21 @@ from iqoption_research.market_data.collection_engine import (
     HistoricalCollectionCoordinator,
 )
 from iqoption_research.market_data.instruments import InstrumentRegistry
+
+OPTIONS_PRODUCT_RESEARCH_SYMBOLS: Final[tuple[str, ...]] = (
+    "EURUSD_OP",
+    "EURGBP_OP",
+    "USDJPY_OP",
+    "GBPUSD_OP",
+)
+PILOT_START_UTC: Final[str] = "2026-10-15T12:01:00+00:00"
+PILOT_END_UTC: Final[str] = "2026-10-15T14:01:00+00:00"
+FULL_CAMPAIGN_START_UTC: Final[str] = "2026-10-15T12:01:00+00:00"
+FULL_CAMPAIGN_END_UTC: Final[str] = "2026-11-30T16:48:00+00:00"
+IDENTITY_ENVELOPE_LIMITATION: Final[str] = (
+    "Broker candle response envelopes omit active_id; instrument identity relies on "
+    "correlated request_id and registered active_id provenance."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,10 +42,12 @@ class AssetBackfillReport:
     symbol: str
     status: str  # "COMPLETED_VERIFIED" | "BLOCKED_UNVERIFIED" | "FAILED" | "CANCELLED"
     job_id: str | None = None
+    product_classification: str = "SPOT"
     retained_candles: int = 0
     gap_count: int = 0
     verified: bool = False
     snapshot_id: str | None = None
+    identity_limitation: str = IDENTITY_ENVELOPE_LIMITATION
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -179,15 +196,18 @@ class MultiAssetBackfillCoordinator:
                     snapshot_id = snap.manifest.snapshot_id
 
                 status = "COMPLETED_VERIFIED" if is_verified else "FAILED"
+                inst = InstrumentRegistry.get(sym)
                 reports.append(
                     AssetBackfillReport(
                         symbol=sym,
                         status=status,
                         job_id=job_id,
+                        product_classification=inst.product_classification,
                         retained_candles=retained,
                         gap_count=gap_count,
                         verified=is_verified,
                         snapshot_id=snapshot_id,
+                        identity_limitation=IDENTITY_ENVELOPE_LIMITATION,
                         error=None if is_verified else "; ".join(integrity.get("errors", [])),
                     )
                 )

@@ -42,6 +42,7 @@ class AssetAlignmentCoverage:
     aligned_matched_candles: int
     missing_on_target_timestamps: int
     coverage_ratio: float
+    product_classification: str = "SPOT"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -214,6 +215,7 @@ def build_synchronized_multi_asset_dataset(
             aligned_matched_candles=n_target,
             missing_on_target_timestamps=0,
             coverage_ratio=1.0 if n_target > 0 else 0.0,
+            product_classification="OPTIONS_PRODUCT" if target_symbol.endswith("_OP") else "SPOT",
         )
     ]
     source_snapshots: dict[str, dict[str, str]] = {
@@ -239,6 +241,7 @@ def build_synchronized_multi_asset_dataset(
                 aligned_matched_candles=matched,
                 missing_on_target_timestamps=missing,
                 coverage_ratio=(matched / n_target) if n_target > 0 else 0.0,
+                product_classification="OPTIONS_PRODUCT" if sym.endswith("_OP") else "SPOT",
             )
         )
         source_snapshots[sym] = {

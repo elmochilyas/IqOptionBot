@@ -238,7 +238,14 @@ class CollectionCenterPanel:
 
         self.combo_symbol = ttk.Combobox(
             sym_frame,
-            values=["EURUSD", "GBPUSD", "USDJPY", "EURUSD-OTC", "GBPUSD-OTC"],
+            values=[
+                "EURUSD",
+                "EURUSD_OP",
+                "GBPUSD_OP",
+                "USDJPY_OP",
+                "EURGBP_OP",
+                "EURUSD-OTC",
+            ],
             state="readonly",
             width=14,
         )
@@ -325,10 +332,24 @@ class CollectionCenterPanel:
         ma_frame = ttk.Frame(cfg_frame)
         ma_frame.grid(row=9, column=1, sticky="ew", pady=4, padx=4)
         self.multi_asset_vars: dict[str, tk.BooleanVar] = {}
-        for sym in ("EURUSD", "GBPUSD", "USDJPY", "EURGBP"):
-            var = tk.BooleanVar(value=(sym == "EURUSD"))
+        for sym in ("EURUSD_OP", "GBPUSD_OP", "USDJPY_OP", "EURGBP_OP"):
+            var = tk.BooleanVar(value=True)
             self.multi_asset_vars[sym] = var
             ttk.Checkbutton(ma_frame, text=sym, variable=var).pack(side="left", padx=(0, 6))
+        self.btn_pilot_preset = ttk.Button(
+            ma_frame,
+            text="Pilot (Oct 15 2h)",
+            command=self._apply_pilot_preset,
+            width=16,
+        )
+        self.btn_pilot_preset.pack(side="left", padx=(4, 4))
+        self.btn_full_r1_preset = ttk.Button(
+            ma_frame,
+            text="Full R1 (Oct15-Nov30)",
+            command=self._apply_full_r1_preset,
+            width=20,
+        )
+        self.btn_full_r1_preset.pack(side="left", padx=(0, 4))
         self.btn_multi_asset_backfill = ttk.Button(
             ma_frame,
             text="Run Multi-Asset Backfill",
@@ -1153,6 +1174,40 @@ class CollectionCenterPanel:
         """Return checked regular-market symbols for multi-asset backfill."""
         return [sym for sym, var in self.multi_asset_vars.items() if var.get()]
 
+    def _apply_pilot_preset(self) -> None:
+        from iqoption_research.market_data.multi_asset_backfill import (
+            OPTIONS_PRODUCT_RESEARCH_SYMBOLS,
+            PILOT_END_UTC,
+            PILOT_START_UTC,
+        )
+
+        self.entry_start_utc.delete(0, "end")
+        self.entry_start_utc.insert(0, PILOT_START_UTC)
+        self.entry_end_utc.delete(0, "end")
+        self.entry_end_utc.insert(0, PILOT_END_UTC)
+        self.combo_timeframe.current(0)
+        for sym, var in self.multi_asset_vars.items():
+            var.set(sym in OPTIONS_PRODUCT_RESEARCH_SYMBOLS)
+        self._update_casablanca_labels()
+        self._log("Applied 2-hour Pilot preset (2026-10-15T12:01Z to 14:01Z, M1, *_OP).")
+
+    def _apply_full_r1_preset(self) -> None:
+        from iqoption_research.market_data.multi_asset_backfill import (
+            FULL_CAMPAIGN_END_UTC,
+            FULL_CAMPAIGN_START_UTC,
+            OPTIONS_PRODUCT_RESEARCH_SYMBOLS,
+        )
+
+        self.entry_start_utc.delete(0, "end")
+        self.entry_start_utc.insert(0, FULL_CAMPAIGN_START_UTC)
+        self.entry_end_utc.delete(0, "end")
+        self.entry_end_utc.insert(0, FULL_CAMPAIGN_END_UTC)
+        self.combo_timeframe.current(0)
+        for sym, var in self.multi_asset_vars.items():
+            var.set(sym in OPTIONS_PRODUCT_RESEARCH_SYMBOLS)
+        self._update_casablanca_labels()
+        self._log("Applied Full R1 preset (2026-10-15T12:01Z to 2026-11-30T16:48Z, M1, *_OP).")
+
     def _start_multi_asset_backfill(self) -> None:
         if self._active_operation is not None:
             messagebox.showwarning(
@@ -1209,7 +1264,9 @@ class CollectionCenterPanel:
 
             async def _run() -> Any:
                 client, cleanup = await _connect_live_client(
-                    saved_credentials=True, account_id=selected_account_id
+                    saved_credentials=True,
+                    account_id=selected_account_id,
+                    allow_options_product_research=any(s.endswith("_OP") for s in verified),
                 )
                 try:
                     ma = MultiAssetBackfillCoordinator(self.coordinator)
@@ -1283,7 +1340,8 @@ class CollectionCenterPanel:
 
             async def _run() -> tuple[dict[str, Any], Path]:
                 client, cleanup = await _connect_live_client(
-                    saved_credentials=True, account_id=selected_account_id
+                    saved_credentials=True,
+                    account_id=selected_account_id,
                 )
                 try:
                     res = await client.discover_instruments()
@@ -1385,7 +1443,8 @@ class CollectionCenterPanel:
 
             async def _run() -> tuple[dict[str, Any], Path]:
                 client, cleanup = await _connect_live_client(
-                    saved_credentials=True, account_id=selected_account_id
+                    saved_credentials=True,
+                    account_id=selected_account_id,
                 )
                 try:
                     res = await client.probe_candle_availability(
@@ -1457,7 +1516,8 @@ class CollectionCenterPanel:
 
             async def _run() -> tuple[dict[str, Any], Path]:
                 client, cleanup = await _connect_live_client(
-                    saved_credentials=True, account_id=selected_account_id
+                    saved_credentials=True,
+                    account_id=selected_account_id,
                 )
                 try:
                     res = await client.run_bounded_discovery_probes(

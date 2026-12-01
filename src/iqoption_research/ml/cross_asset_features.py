@@ -22,9 +22,16 @@ DEFAULT_VOL_WINDOW = 20
 DEFAULT_MOM_WINDOW = 5
 
 
-def usd_orientation_sign(symbol: str) -> float:
-    """Return +1.0 for XXXUSD pairs, -1.0 for USDXXX pairs (e.g. USDJPY)."""
+def _base_pair_code(symbol: str) -> str:
     sym = symbol.strip().upper().replace("/", "").replace("_", "")
+    if sym.endswith("OP") and len(sym) == 8:
+        sym = sym[:-2]
+    return sym
+
+
+def usd_orientation_sign(symbol: str) -> float:
+    """Return +1.0 for XXXUSD pairs, -1.0 for USDXXX pairs (e.g. USDJPY, USDJPY_OP)."""
+    sym = _base_pair_code(symbol)
     if sym.startswith("USD") and not sym.endswith("USD"):
         return -1.0
     return 1.0
@@ -112,9 +119,11 @@ def compute_cross_asset_features(
         aux_ret_1[sym] = r1
         aux_contig[sym] = ctg
 
-    usd_factor_syms = [s for s in aux_symbols if "USD" in s.upper()]
-    has_gbpusd = "GBPUSD" in bundle.auxiliary_candles_by_ts
-    has_eurgbp = "EURGBP" in bundle.auxiliary_candles_by_ts
+    usd_factor_syms = [s for s in aux_symbols if "USD" in _base_pair_code(s)]
+    gbpusd_sym = next((s for s in aux_symbols if _base_pair_code(s) == "GBPUSD"), None)
+    eurgbp_sym = next((s for s in aux_symbols if _base_pair_code(s) == "EURGBP"), None)
+    has_gbpusd = gbpusd_sym is not None
+    has_eurgbp = eurgbp_sym is not None
 
     for i in range(DEFAULT_ROLLING_CORR_WINDOW, n):
         if not bool(bundle.common_mask[i]):
@@ -181,9 +190,15 @@ def compute_cross_asset_features(
         usd_strength = float(np.mean(usd_strength_vals)) if usd_strength_vals else 0.0
 
         tri_div = 0.0
-        if has_gbpusd and has_eurgbp and not cross_invalid[i]:
+        if (
+            has_gbpusd
+            and has_eurgbp
+            and gbpusd_sym is not None
+            and eurgbp_sym is not None
+            and not cross_invalid[i]
+        ):
             # EURUSD - (EURGBP + GBPUSD) in log-return space (all +1 orientation)
-            tri_div = float(target_ret_1[i] - (aux_ret_1["EURGBP"][i] + aux_ret_1["GBPUSD"][i]))
+            tri_div = float(target_ret_1[i] - (aux_ret_1[eurgbp_sym][i] + aux_ret_1[gbpusd_sym][i]))
 
         sync_ratio = sync_valid / len(aux_symbols) if aux_symbols else 0.0
 

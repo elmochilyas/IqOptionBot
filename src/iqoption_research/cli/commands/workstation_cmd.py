@@ -13,6 +13,7 @@ import typer
 
 from iqoption_research.auth.vault import WindowsCredentialVault
 from iqoption_research.market_data import extended
+from iqoption_research.market_data.collection_policy import get_policy
 from iqoption_research.market_data.extended import (
     ExtendedCollection,
     ScheduledMarketClosure,
@@ -52,7 +53,10 @@ def account_entry(account_id: str | None = typer.Option(None, "--account-id")) -
 @app.command("collect")
 def collect(
     account_id: str = typer.Option(..., "--account-id"),
-    minutes: int = typer.Option(..., "--minutes"),
+    minutes: int = typer.Option(0, "--minutes"),
+    policy: str = typer.Option("LEGACY_PHASE38", "--policy"),
+    until_stopped: bool = typer.Option(False, "--until-stopped"),
+    target_eligible_candles: int | None = typer.Option(None, "--target-eligible-candles"),
     live: bool = typer.Option(False, "--live"),
     authorize: bool = typer.Option(False, "--yes-i-understand"),
     allow_shortened_session: bool = typer.Option(
@@ -64,7 +68,20 @@ def collect(
     status_file: Path | None = typer.Option(None, "--status-file", hidden=True),
 ) -> None:
     """One read-only EURUSD collection, completely separate from Phase 38."""
-    validate_duration(minutes)
+    policy_val = policy if isinstance(policy, str) else "LEGACY_PHASE38"
+    until_val = until_stopped if isinstance(until_stopped, bool) else False
+    target_val = target_eligible_candles if type(target_eligible_candles) is int else None
+    try:
+        selected_policy = get_policy(policy_val)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if policy_val == "LEGACY_PHASE38" and not until_val:
+        validate_duration(minutes)
+    else:
+        try:
+            selected_policy.validate(minutes, until_stopped=until_val)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
     require_terminal()
     if not live or not authorize:
         raise typer.BadParameter("Collection requires --live and --yes-i-understand")
@@ -76,7 +93,7 @@ def collect(
         raise typer.BadParameter(str(exc)) from exc
 
     # Pre-flight: verify requested duration fits within scheduled open hours.
-    if (
+    if not until_val and (
         extended.require_regular_market == require_regular_market
         or extended.assess_duration_market_fit != assess_duration_market_fit
     ):
@@ -98,7 +115,18 @@ def collect(
             )
 
     root = Path(__file__).resolve().parents[4]
-    session = ExtendedCollection(root, minutes, account_id, status_path=status_file)
+    if policy_val == "LEGACY_PHASE38" and not until_val and target_val is None:
+        session = ExtendedCollection(root, minutes, account_id, status_path=status_file)
+    else:
+        session = ExtendedCollection(
+            root,
+            minutes,
+            account_id,
+            policy=selected_policy,
+            until_stopped=until_val,
+            target_eligible_candles=target_val,
+            status_path=status_file,
+        )
     typer.echo(f"Extended collection destination: {session.directory}")
     asyncio.run(session.run(cancel_file))
     reason = session.state["termination_reason"]

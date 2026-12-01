@@ -124,8 +124,11 @@ POLICIES: Final[dict[str, CollectionPolicy]] = {
 
 
 def get_policy(name: str) -> CollectionPolicy:
-    """Resolve a policy by its stable CLI name."""
-    try:
-        return POLICIES[str(name).strip().lower()]
-    except KeyError as exc:
-        raise ValueError(f"Unknown collection policy: {name}") from exc
+    """Resolve a policy by its CLI key or policy name."""
+    key = str(name).strip().lower()
+    if key in POLICIES:
+        return POLICIES[key]
+    for policy in POLICIES.values():
+        if policy.name.lower() == key:
+            return policy
+    raise ValueError(f"Unknown collection policy: {name}")

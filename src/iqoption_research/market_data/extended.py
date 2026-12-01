@@ -13,6 +13,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
+from iqoption_research.market_data.collection_policy import (
+    LEGACY_POLICY,
+    CollectionPolicy,
+)
 from iqoption_research.market_data.collector import DataAcquisitionError
 from iqoption_research.market_data.extended_store import (
     NAMESPACE,
@@ -232,24 +236,34 @@ class ExtendedCollection:
     def __init__(
         self,
         root: Path,
-        minutes: int,
+        minutes: int | None,
         account_id: str,
         *,
+        policy: CollectionPolicy = LEGACY_POLICY,
+        until_stopped: bool = False,
+        target_eligible_candles: int | None = None,
         wall: Callable[[], float] = time.time,
         mono: Callable[[], float] = time.monotonic,
         status_path: Path | None = None,
     ) -> None:
-        validate_duration(minutes)
+        if policy == LEGACY_POLICY and not until_stopped:
+            validate_duration(int(minutes or 0))
+        else:
+            policy.validate(int(minutes or 0), until_stopped=until_stopped)
         if uuid.UUID(hex=account_id).hex != account_id:
             raise ValueError("An opaque saved account ID is required")
         self.wall, self.mono = wall, mono
         self.status_path = status_path
-        self.minutes, self.account_id = minutes, account_id
+        self.policy = policy
+        self.until_stopped = until_stopped
+        self.target_eligible_candles = target_eligible_candles
+        self.minutes = 0 if until_stopped else int(minutes or 0)
+        self.account_id = account_id
         self.session_id = "collection_" + uuid.uuid4().hex
         self.directory = root / NAMESPACE / self.session_id
         self.directory.mkdir(parents=True, exist_ok=False)
         self.started = wall()
-        self.deadline = mono() + minutes * 60
+        self.deadline = float("inf") if until_stopped else mono() + self.minutes * 60
         self.first_boundary = int(self.started) // 60 * 60
         self.last_boundary = self.first_boundary - 60
         self.connected_at: float | None = None
@@ -259,6 +273,7 @@ class ExtendedCollection:
             "connection": "DISCONNECTED",
             "wallet_classification": "UNKNOWN",
             "valid_candles": 0,
+            "research_eligible_candles": 0,
             "rejected_candles": 0,
             "duplicate_boundaries": 0,
             "missing_boundaries": [],
@@ -275,8 +290,11 @@ class ExtendedCollection:
                 "account_id": account_id,
                 "started_at_utc": datetime.fromtimestamp(self.started, UTC).isoformat(),
                 "started_at_ts": self.started,
-                "authorized_minutes": minutes,
-                "authorized_end_ts": self.started + minutes * 60,
+                "authorized_minutes": None if until_stopped else self.minutes,
+                "until_manually_stopped": until_stopped,
+                "policy": policy.name,
+                "eligible_candle_target": target_eligible_candles,
+                "authorized_end_ts": None if until_stopped else self.started + self.minutes * 60,
                 "symbol": "EURUSD",
                 "timeframe_seconds": 60,
                 "source": "iqoption",
@@ -289,14 +307,20 @@ class ExtendedCollection:
         self.publish_state()
 
     def publish_state(self, *, is_final: bool = False) -> None:
-        remaining = 0.0 if is_final else max(0.0, self.deadline - self.mono())
+        remaining = (
+            0.0 if (is_final or self.until_stopped) else max(0.0, self.deadline - self.mono())
+        )
         expected = set(range(self.first_boundary, self.last_boundary + 1, 60))
         actual = {c.to_ts for c in self.seen.values()}
-        elapsed = (
-            min(self.minutes * 60, max(0.0, self.wall() - self.started))
-            if is_final
-            else min(self.minutes * 60, self.minutes * 60 - remaining)
-        )
+        if self.until_stopped:
+            elapsed = max(0.0, self.wall() - self.started)
+        else:
+            elapsed = (
+                min(self.minutes * 60, max(0.0, self.wall() - self.started))
+                if is_final
+                else min(self.minutes * 60, self.minutes * 60 - remaining)
+            )
+        eligible = len(actual) if self.state.get("wallet_classification") == "PRACTICE" else 0
         self.state.update(
             elapsed_seconds=elapsed,
             remaining_seconds=remaining,
@@ -304,6 +328,7 @@ class ExtendedCollection:
                 max(0, self.mono() - self.connected_at) if self.connected_at is not None else 0
             ),
             valid_candles=len(actual),
+            research_eligible_candles=eligible,
             missing_boundaries=sorted(expected - actual),
             coverage=len(actual & expected) / len(expected) if expected else 0.0,
             last_verified_candle=max(actual) if actual else None,
@@ -374,19 +399,22 @@ class ExtendedCollection:
         self.seen.update((c.from_ts, c) for c in ordered)
         self.failures = 0
 
-    async def observe(self, client: CollectionBroker) -> None:
-        """Collect candles until the authorized deadline or a scheduled market closure.
-
-        Termination reasons set here:
-        - ``DURATION_LIMIT``: the authorized deadline elapsed normally.
-        - ``SCHEDULED_MARKET_CLOSURE``: the regular market closed on schedule.
-        - ``BROKER_DISCONNECTED``: the connection dropped unexpectedly.
-        - ``REPEATED_DATA_QUALITY_FAILURE``: three consecutive data-quality rejections.
-        - ``STALE_OR_INVALID_BROKER_CLOCK``: clock freshness or uncertainty checks failed.
-        - ``UNVERIFIED_BROKER_CLOCK``: clock server time or uncertainty missing.
-        """
+    async def observe(self, client: CollectionBroker, *, cancel_file: Path | None = None) -> None:
+        """Collect candles until the authorized deadline, target, cancel, or market closure."""
         client.assert_read_only()
         while self.mono() < self.deadline:
+            if cancel_file is not None and await asyncio.to_thread(cancel_file.exists):
+                self.state["termination_reason"] = "OPERATOR_CANCELLED"
+                return
+            eligible_count = (
+                len(self.seen) if self.state.get("wallet_classification") == "PRACTICE" else 0
+            )
+            if (
+                self.target_eligible_candles is not None
+                and eligible_count >= self.target_eligible_candles
+            ):
+                self.state["termination_reason"] = "TARGET_REACHED"
+                return
             if not client.is_authenticated or client.is_failed:
                 raise BrokerDisconnectedError("BROKER_DISCONNECTED")
             now_utc = datetime.fromtimestamp(self.wall(), UTC)
@@ -487,7 +515,7 @@ class ExtendedCollection:
                 self.publish_state()
                 if not await client.wait_for_server_time_sync(timeout=15):
                     raise BrokerClockUnavailableError("BROKER_CLOCK_UNAVAILABLE")
-                await self.observe(client)
+                await self.observe(client, cancel_file=cancel_file)
 
         task = asyncio.create_task(connected())
         try:
@@ -519,7 +547,21 @@ class ExtendedCollection:
                 raise RuntimeError("Collection failed: " + exc.TERMINATION_REASON) from None
         except Exception as exc:  # noqa: BLE001 - sanitize failures before CLI exception reporting
             self.state["termination_reason"] = "FAILED_" + type(exc).__name__
-            raise RuntimeError("Collection failed: " + type(exc).__name__) from None
+            self.state["failure_details"] = {
+                "operation": "collection_runtime",
+                "exception_type": type(exc).__name__,
+                "resource": self.status_path.name if self.status_path else "state.json",
+                "data_preserved": bool(self.seen),
+                "preserved_valid_candles": len(self.seen),
+                "recovery_action": (
+                    "Committed candles and receipts were preserved. "
+                    "Verify no external process is locking session files and retry Start Collection."
+                ),
+            }
+            raise RuntimeError(
+                f"Collection failed ({type(exc).__name__}); "
+                f"preserved {len(self.seen)} valid candle(s)"
+            ) from None
         finally:
             if not task.done():
                 task.cancel()

@@ -40,7 +40,9 @@ def save_trial_predictions_parquet(
     trial_id: str,
     suite_id: str,
     snapshot_id: str,
+    snapshot_sha256: str = "",
     partition_manifest_id: str,
+    partition_manifest_sha256: str = "",
     model_family: str,
     feature_set: str,
     horizon_bars: int,
@@ -62,11 +64,13 @@ def save_trial_predictions_parquet(
     accepted_count = int(df["accepted"].sum()) if not df.empty and "accepted" in df.columns else 0
     total_count = len(df)
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "suite_id": suite_id,
         "trial_id": trial_id,
         "snapshot_id": snapshot_id,
+        "snapshot_sha256": snapshot_sha256,
         "partition_manifest_id": partition_manifest_id,
+        "partition_manifest_sha256": partition_manifest_sha256,
         "model_family": model_family,
         "feature_set": feature_set,
         "horizon_bars": horizon_bars,

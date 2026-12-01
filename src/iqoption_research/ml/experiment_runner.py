@@ -370,7 +370,9 @@ class ExperimentRunner:
                     trial_id=trial.trial_id,
                     suite_id=suite_id,
                     snapshot_id=target_snap.manifest.snapshot_id,
+                    snapshot_sha256=target_snap.manifest.sha256_checksum,
                     partition_manifest_id=manifest.manifest_id,
+                    partition_manifest_sha256=manifest.manifest_sha256,
                     model_family=trial.model_family,
                     feature_set=trial.feature_set,
                     horizon_bars=int(spec.horizon_bars),
@@ -438,6 +440,53 @@ class ExperimentRunner:
         summary_dict["prediction_artifacts"] = prediction_artifacts
         (summary_dir / "summary.json").write_text(
             json.dumps(summary_dict, indent=2), encoding="utf-8"
+        )
+
+        # Persist family-wide Holm-Bonferroni statistical comparisons & decisions
+        from iqoption_research.ml.prediction_evidence import load_trial_predictions_parquet
+        from iqoption_research.ml.research_engine import evaluate_trial_from_prediction_evidence
+
+        n_non_base = max(
+            1,
+            sum(
+                1
+                for r in reports
+                if r.model_family
+                not in (
+                    "majority_class",
+                    "seeded_random",
+                    "rule_based_momentum",
+                    "rule_based_reversal",
+                )
+            ),
+        )
+        comparisons: dict[str, Any] = {}
+        for r in reports:
+            rel = prediction_artifacts.get(r.trial_id)
+            if not rel:
+                continue
+            try:
+                df_p, _ = load_trial_predictions_parquet(summary_dir / rel)
+                payout_r, paired_r, dec_r = evaluate_trial_from_prediction_evidence(
+                    r, df_p, n_hypotheses=n_non_base
+                )
+                comparisons[r.trial_id] = {
+                    "payout": payout_r.to_dict(),
+                    "paired": paired_r.to_dict(),
+                    "decision": dec_r.to_dict(),
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Skipping statistical comparison for %s: %s", r.trial_id, exc)
+        (summary_dir / "statistical_comparisons.json").write_text(
+            json.dumps(
+                {
+                    "suite_id": suite_id,
+                    "n_hypotheses_family": n_non_base,
+                    "comparisons": comparisons,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
         )
 
         return summary

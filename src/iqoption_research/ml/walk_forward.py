@@ -392,7 +392,8 @@ def run_walk_forward_evaluation(
 
     # 2. Divide available chronological data into K expanding folds
     buffer_bars = purging_bars + embargo_bars
-    val_fold_len = (n_candles - 500) // (k_folds + 1)
+    min_train_bars = max(500, int(0.30 * n_candles)) if n_candles >= 2000 else 500
+    val_fold_len = (n_candles - min_train_bars) // (k_folds + 1)
     cal_len = max(val_fold_len // 2, 200)
 
     fold_results: list[FoldResult] = []
@@ -400,12 +401,13 @@ def run_walk_forward_evaluation(
     all_pooled_selected_mask: list[bool] = []
     all_pooled_decisions: list[str] = []
     all_pooled_true_dirs: list[str] = []
+    all_pooled_maj_dirs: list[str] = []
     all_pooled_probs: list[float] = []
     all_pooled_targets: list[int] = []
     all_pooled_timestamps: list[int] = []
 
     for fold_i in range(k_folds):
-        train_end = 500 + fold_i * val_fold_len
+        train_end = min_train_bars + fold_i * val_fold_len
         cal_start = train_end + buffer_bars
         cal_end = cal_start + cal_len
         val_start = cal_end + buffer_bars
@@ -555,6 +557,7 @@ def run_walk_forward_evaluation(
         all_pooled_selected_mask.extend(is_selected.tolist())
         all_pooled_decisions.extend(decisions)
         all_pooled_true_dirs.extend(true_dirs)
+        all_pooled_maj_dirs.extend("UP" if float(mp) >= 0.5 else "DOWN" for mp in maj_probs)
         all_pooled_probs.extend(p_up.tolist())
         all_pooled_targets.extend(y_val.tolist())
         all_pooled_timestamps.extend(ts_val.tolist())
@@ -564,6 +567,7 @@ def run_walk_forward_evaluation(
             cal_ts = ts_all[cal_mask] if np.any(cal_mask) else tr_ts
             out_fold_boundaries.append({
                 "fold_index": fold_i,
+                "min_train_bars_policy": min_train_bars,
                 "train_from_ts": int(tr_ts[0]),
                 "train_to_ts": int(tr_ts[-1]),
                 "cal_from_ts": int(cal_ts[0]),
@@ -706,13 +710,13 @@ def run_walk_forward_evaluation(
     worst_fold = min(fold_accs) if fold_accs else None
     fold_std = float(np.std(fold_accs, ddof=1)) if len(fold_accs) > 1 else None
 
-    # Majority baseline on exact same selected observations
+    # Fold-causal majority baseline on exact same selected observations
+    # (matches saved baseline_direction in prediction artifacts)
     maj_tot_wins = 0
-    # Class frequency of 1 across pooled targets
-    p1_emp = float(np.mean(all_pooled_targets)) if all_pooled_targets else 0.5
-    maj_dir = "UP" if p1_emp >= 0.5 else "DOWN"
-    for sel, td in zip(all_pooled_selected_mask, all_pooled_true_dirs, strict=False):
-        if sel and maj_dir == td:
+    for sel, md, td in zip(
+        all_pooled_selected_mask, all_pooled_maj_dirs, all_pooled_true_dirs, strict=False
+    ):
+        if sel and md == td:
             maj_tot_wins += 1
     maj_acc_on_mask = maj_tot_wins / tot_selected if tot_selected > 0 else None
     baseline_imp = (

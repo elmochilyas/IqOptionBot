@@ -149,7 +149,7 @@ def _register_snapshot(
         sha256_checksum=sha,
     )
     snap = ResearchDatasetManager(root).prepare_dataset(
-        [src], symbol=candles[0].symbol, snapshot_id=snapshot_id, purpose="DEVELOPMENT"
+        [src], snapshot_id=snapshot_id, purpose="DEVELOPMENT"
     )
     return snap.manifest.snapshot_id
 
@@ -223,10 +223,10 @@ def test_synchronized_alignment_closures_integrity_and_reservation(
     )
     assert reloaded.manifest.common_eligible_count == 65
 
-    # Tamper detection on auxiliary snapshot
+    # Tamper detection on auxiliary snapshot (list_snapshots rejects corrupted checksum)
     gbp_pq = tmp_path / "data" / "research_datasets" / s_gbp / "candles.parquet"
     gbp_pq.write_bytes(b"corrupted")
-    with pytest.raises(ValueError, match="integrity"):
+    with pytest.raises(ValueError, match=r"not found"):
         load_synchronized_multi_asset_dataset(
             tmp_path, bundle.manifest.aligned_dataset_id, purpose="DEVELOPMENT"
         )
@@ -238,7 +238,7 @@ def test_synchronized_alignment_closures_integrity_and_reservation(
         json.dumps({
             "reservations": [
                 {
-                    "partition_id": "R3_CONFIRMATORY",
+                    "id": "R3_CONFIRMATORY",
                     "purpose": "CONFIRMATORY",
                     "start_utc": datetime.fromtimestamp(start_ts, UTC).isoformat(),
                     "end_utc": datetime.fromtimestamp(start_ts + 80 * 60, UTC).isoformat(),
@@ -300,9 +300,13 @@ def test_cross_asset_quote_orientation_and_prefix_invariance(
             is_complete=True,
             provenance="historical",
         )
-    s_eur_pert = _register_snapshot(tmp_path, "rds_s_eur_pert", eur_pert)
+    pert_root = tmp_path / "pert"
+    s_eur_pert = _register_snapshot(pert_root, "rds_s_eur_pert", eur_pert)
+    s_gbp_pert = _register_snapshot(pert_root, "rds_s_gbp_pert", gbp_c)
+    s_jpy_pert = _register_snapshot(pert_root, "rds_s_jpy_pert", jpy_c)
+    s_eg_pert = _register_snapshot(pert_root, "rds_s_eg_pert", eg_c)
     bundle_pert = build_synchronized_multi_asset_dataset(
-        tmp_path, s_eur_pert, [s_gbp, s_jpy, s_eg], save=False
+        pert_root, s_eur_pert, [s_gbp_pert, s_jpy_pert, s_eg_pert], save=False
     )
     fm_pert = compute_cross_asset_features(bundle_pert)
 
@@ -362,9 +366,59 @@ def test_forward_eval_exclusion_breakdown_and_context_continuity(tmp_path: Path)
     assert res1.exclusion_breakdown["batch_total_candles"] == 100
     assert res1.exclusion_breakdown["warmup_excluded"] >= 20
 
-    # Second contiguous batch uses prior R2 context so warmup_excluded == 0!
+    # Second contiguous batch uses prior R2 context so warmup_excluded == 0
+    # AND recovers the previously unevaluable final candle of batch 1!
     res2 = evaluate_frozen_model_incremental(tmp_path, frozen.frozen_model_id, s_b2)
     assert res2.exclusion_breakdown["context_prepended_candles"] == 60
     assert res2.exclusion_breakdown["warmup_excluded"] == 0
+    assert res2.exclusion_breakdown["recovered_boundary_count"] == 1
     assert res2.skipped_duplicate_count == 0
     assert res2.total_observations == res1.total_observations + res2.newly_evaluated_count
+
+
+def test_instrument_discovery_protocol_sanitization_and_probe_allowlist(tmp_path: Path) -> None:
+    from iqoption_research.connectors.iqoption.protocol import (
+        validate_spot_market_data_frame,
+    )
+    from iqoption_research.market_data.instrument_discovery import (
+        parse_initialization_data_actives,
+        save_discovery_evidence,
+    )
+
+    valid_frame = {
+        "name": "sendMessage",
+        "msg": {"name": "get-initialization-data", "version": "4.0", "body": {}},
+        "request_id": "init-1",
+    }
+    validate_spot_market_data_frame(valid_frame, authenticated=True)
+
+    fake_resp = {
+        "msg": {
+            "forex": {
+                "actives": {
+                    "1": {"name": "EUR/USD", "enabled": True, "precision": 5, "pip_size": 0.0001},
+                    "5": {"name": "GBP/USD", "enabled": True, "precision": 5},
+                    "6": {"name": "USD/JPY", "enabled": True, "precision": 3},
+                    "2": {"name": "EUR/GBP", "enabled": True, "precision": 5},
+                    "76": {"name": "EUR/USD-OTC", "enabled": True, "precision": 5},
+                }
+            }
+        }
+    }
+    items = parse_initialization_data_actives(fake_resp)
+    by_sym = {(i.symbol, i.is_otc): i for i in items}
+    assert by_sym["EURUSD", False].active_id == 1
+    assert by_sym["GBPUSD", False].active_id == 5
+    assert by_sym["USDJPY", False].active_id == 6
+    assert by_sym["EURGBP", False].active_id == 2
+    assert by_sym["EURUSD_OTC", True].active_id == 76
+    assert all(not i.candle_availability_verified for i in items)
+
+    saved = save_discovery_evidence(
+        tmp_path,
+        {"ssid": "secret-ssid", "token": "secret", "instruments": [i.to_dict() for i in items]},
+    )
+    saved_doc = json.loads(saved.read_text(encoding="utf-8"))
+    assert "ssid" not in saved_doc
+    assert "token" not in saved_doc
+    assert len(saved_doc["instruments"]) == 5

@@ -24,6 +24,14 @@ from iqoption_research.ml.experiment_runner import (
     ExperimentRunner,
     ExperimentSuiteSummary,
 )
+from iqoption_research.ml.forward_evaluation import (
+    DEFAULT_FORWARD_MODELS_DIR,
+    ReferenceModelSpec,
+    evaluate_frozen_model_incremental,
+    export_forward_evidence,
+    freeze_reference_model,
+    list_frozen_forward_models,
+)
 from iqoption_research.ml.laboratory import (
     ExperimentConfig,
     ExperimentResult,
@@ -118,7 +126,12 @@ class ModelLaboratoryPanel:
         self.sub_notebook.add(self.candidate_review_frame, text="Candidate Review")
         self._build_candidate_review_tab()
 
-        # Tab 5: Multi-Horizon & Regimes (Phase 43)
+        # Tab 5: Forward Evaluation (Frozen R1 -> Fresh R2)
+        self.forward_eval_frame = ttk.Frame(self.sub_notebook, padding=10)
+        self.sub_notebook.add(self.forward_eval_frame, text="Forward Evaluation")
+        self._build_forward_eval_tab()
+
+        # Tab 6: Multi-Horizon & Regimes (Phase 43)
         self.mh_frame = ttk.Frame(self.sub_notebook, padding=10)
         self.sub_notebook.add(self.mh_frame, text="Multi-Horizon & Regimes (Phase 43)")
         self._build_multi_horizon_tab()
@@ -508,6 +521,15 @@ class ModelLaboratoryPanel:
             self.train_snapshot_combo.set(select_snapshot_id)
         elif s_ids and self.train_snapshot_combo.get() not in s_ids:
             self.train_snapshot_combo.current(0)
+        if hasattr(self, "fwd_r1_combo"):
+            self.fwd_r1_combo["values"] = s_ids
+            if s_ids and self.fwd_r1_combo.get() not in s_ids:
+                dev_ref = next((i for i in s_ids if "dev_filtered" in i), s_ids[0])
+                self.fwd_r1_combo.set(dev_ref)
+        if hasattr(self, "fwd_eval_combo"):
+            self.fwd_eval_combo["values"] = s_ids
+            if s_ids and self.fwd_eval_combo.get() not in s_ids:
+                self.fwd_eval_combo.current(0)
 
     def refresh(self, *, select_snapshot_id: str | None = None) -> None:
         """Scan snapshots and models offline via dashboard executor."""
@@ -1670,3 +1692,216 @@ class ModelLaboratoryPanel:
             )
         lines.append(f"\n{diag.disclaimer}")
         self._write_text(self.eval_detail_text, "\n".join(lines))
+
+    def _build_forward_eval_tab(self) -> None:
+        ttk.Label(
+            self.forward_eval_frame,
+            text=(
+                "Frozen Forward Evaluation (R1 Reference → Fresh R2 Observations) · "
+                "Zero Retraining · Execution Authority: NONE"
+            ),
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        freeze_box = ttk.LabelFrame(
+            self.forward_eval_frame,
+            text="1. Freeze Experimental Reference Model (R1 Only)",
+            padding=8,
+        )
+        freeze_box.pack(fill="x", pady=(0, 6))
+
+        r1_row = ttk.Frame(freeze_box)
+        r1_row.pack(fill="x", pady=2)
+        ttk.Label(r1_row, text="R1 Dataset:").pack(side="left", padx=(0, 4))
+        self.fwd_r1_combo = ttk.Combobox(r1_row, state="readonly", width=36)
+        self.fwd_r1_combo.pack(side="left", padx=(0, 8))
+        ttk.Label(r1_row, text="Model:").pack(side="left", padx=(0, 4))
+        self.fwd_model_family = ttk.Combobox(
+            r1_row,
+            values=[
+                "random_forest",
+                "logistic_regression",
+                "extra_trees",
+                "hist_gradient_boosting",
+            ],
+            state="readonly",
+            width=22,
+        )
+        self.fwd_model_family.set("random_forest")
+        self.fwd_model_family.pack(side="left", padx=(0, 8))
+        ttk.Label(r1_row, text="Threshold:").pack(side="left", padx=(0, 4))
+        self.fwd_threshold_entry = ttk.Entry(r1_row, width=6)
+        self.fwd_threshold_entry.insert(0, "0.55")
+        self.fwd_threshold_entry.pack(side="left", padx=(0, 8))
+        self.btn_freeze_ref = ttk.Button(
+            r1_row, text="Fit & Freeze Reference Model", command=self._freeze_forward_model_action
+        )
+        self.btn_freeze_ref.pack(side="left")
+
+        eval_box = ttk.LabelFrame(
+            self.forward_eval_frame,
+            text="2. Incremental Forward Evaluation (Fresh R2 Data)",
+            padding=8,
+        )
+        eval_box.pack(fill="x", pady=(0, 6))
+        e_row = ttk.Frame(eval_box)
+        e_row.pack(fill="x", pady=2)
+        ttk.Label(e_row, text="Frozen Model:").pack(side="left", padx=(0, 4))
+        self.fwd_model_combo = ttk.Combobox(e_row, state="readonly", width=36)
+        self.fwd_model_combo.pack(side="left", padx=(0, 8))
+        self.fwd_model_combo.bind("<<ComboboxSelected>>", self._on_fwd_model_selected)
+        ttk.Label(e_row, text="Eval Dataset (R2):").pack(side="left", padx=(0, 4))
+        self.fwd_eval_combo = ttk.Combobox(e_row, state="readonly", width=32)
+        self.fwd_eval_combo.pack(side="left", padx=(0, 8))
+        self.btn_eval_forward = ttk.Button(
+            e_row, text="Evaluate New Observations", command=self._evaluate_forward_action
+        )
+        self.btn_eval_forward.pack(side="left", padx=(0, 6))
+        self.btn_export_forward = ttk.Button(
+            e_row, text="Export Evidence", command=self._export_forward_action
+        )
+        self.btn_export_forward.pack(side="left")
+
+        self.fwd_detail_text = tk.Text(
+            self.forward_eval_frame,
+            wrap="word",
+            font=("Consolas", 10),
+            relief="flat",
+            padx=10,
+            pady=8,
+        )
+        fwd_scroll = ttk.Scrollbar(
+            self.forward_eval_frame, orient="vertical", command=self.fwd_detail_text.yview
+        )
+        self.fwd_detail_text.configure(yscrollcommand=fwd_scroll.set)
+        fwd_scroll.pack(side="right", fill="y")
+        self.fwd_detail_text.pack(fill="both", expand=True)
+        self._refresh_forward_models()
+
+    def _refresh_forward_models(self, select_id: str | None = None) -> None:
+        models = list_frozen_forward_models(self.root)
+        self._fwd_models_by_id = {str(m["frozen_model_id"]): m for m in models}
+        ids = list(self._fwd_models_by_id.keys())
+        self.fwd_model_combo.configure(values=ids)
+        target = select_id if select_id in self._fwd_models_by_id else (ids[0] if ids else "")
+        if target:
+            self.fwd_model_combo.set(target)
+            self._on_fwd_model_selected()
+        else:
+            self.fwd_model_combo.set("")
+            self._write_text(
+                self.fwd_detail_text,
+                "No frozen forward-evaluation reference model yet.\n\n"
+                "Note: Walk-forward cross-validation models are multi-fold and are NOT a single frozen model.\n"
+                "Use 'Fit & Freeze Reference Model' above to freeze one R1 model before evaluating R2.",
+            )
+
+    def _on_fwd_model_selected(self, _event: object = None) -> None:
+        fid = self.fwd_model_combo.get().strip()
+        m = self._fwd_models_by_id.get(fid)
+        if not m:
+            return
+        lines = [
+            f"FROZEN REFERENCE MODEL: {fid}",
+            f"Bundle SHA-256: {str(m.get('bundle_sha256', ''))[:16]}...  |  "
+            f"Distinct from Walk-Forward Fold Models: {m.get('distinct_from_walk_forward_fold_models')}",
+            f"Model: {m.get('model_family')}  |  Preset: {m.get('feature_preset')}  |  "
+            f"Horizon: H{m.get('horizon_bars')}  |  Calib: {m.get('calibration_method')}  |  "
+            f"Threshold: {m.get('confidence_threshold')}",
+            f"R1 Snapshot: {m.get('r1_snapshot_id')}  |  Train Samples: {m.get('train_samples')}  |  "
+            f"Cal Samples: {m.get('cal_samples')}",
+            f"Train Range: {datetime.fromtimestamp(int(m['train_from_ts']), UTC).strftime('%Y-%m-%d %H:%M UTC')} → "
+            f"{datetime.fromtimestamp(int(m['train_to_ts']), UTC).strftime('%Y-%m-%d %H:%M UTC')}",
+            f"Cal Range:   {datetime.fromtimestamp(int(m['cal_from_ts']), UTC).strftime('%Y-%m-%d %H:%M UTC')} → "
+            f"{datetime.fromtimestamp(int(m['cal_to_ts']), UTC).strftime('%Y-%m-%d %H:%M UTC')}",
+            "",
+        ]
+        summary_file = self.root / DEFAULT_FORWARD_MODELS_DIR / fid / "cumulative_summary.json"
+        if summary_file.is_file():
+            try:
+                s = json.loads(summary_file.read_text(encoding="utf-8"))
+                p = s.get("payout", {})
+                d = s.get("decision", {})
+                pr = s.get("paired", {})
+                lines.extend([
+                    "--- Cumulative Forward Evaluation (R2) ---",
+                    f"Latest Eval Snapshot: {s.get('eval_snapshot_id')}  |  "
+                    f"Total Obs: {s.get('total_observations')} (New: {s.get('newly_evaluated_count')}, "
+                    f"Skipped Dup: {s.get('skipped_duplicate_count')})",
+                    f"Accepted: {p.get('accepted_signals')}  |  Abstained: "
+                    f"{int(p.get('total_observations', 0)) - int(p.get('accepted_signals', 0))}  |  "
+                    f"Coverage: {float(p.get('coverage', 0.0)):.2%}",
+                    f"Wins/Losses/Ties: {p.get('wins')}/{p.get('losses')}/{p.get('ties')}  |  "
+                    f"Accuracy: {p.get('decisive_win_rate')}  |  EV@0.85: {p.get('expected_value_per_signal')}",
+                    f"Simulated Return: {p.get('simulated_net_return')}  |  "
+                    f"Max Drawdown: {p.get('max_drawdown')}",
+                    f"Day-Block CI: [{pr.get('day_block_ci_low')}, {pr.get('day_block_ci_high')}]  |  "
+                    f"Holm p: {pr.get('holm_adjusted_p')}",
+                    f"Research Decision: {d.get('decision')}  |  Authority: {d.get('execution_authority')}",
+                ])
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"Failed reading cumulative summary: {exc}")
+        else:
+            lines.append("No forward evaluation observations recorded yet.")
+        self._write_text(self.fwd_detail_text, "\n".join(lines))
+
+    def _freeze_forward_model_action(self) -> None:
+        r1_id = self.fwd_r1_combo.get().strip()
+        if not r1_id:
+            messagebox.showwarning("Missing R1 Dataset", "Select an R1 development dataset first.")
+            return
+        try:
+            thr = float(self.fwd_threshold_entry.get().strip())
+        except ValueError:
+            messagebox.showerror(
+                "Invalid Threshold", "Confidence threshold must be a float in [0.5, 1.0)."
+            )
+            return
+        spec = ReferenceModelSpec(
+            r1_snapshot_id=r1_id,
+            model_family=self.fwd_model_family.get().strip() or "random_forest",
+            confidence_threshold=thr,
+        )
+
+        def _run() -> None:
+            frozen = freeze_reference_model(self.root, spec)
+
+            def _done() -> None:
+                self._refresh_forward_models(select_id=frozen.frozen_model_id)
+                messagebox.showinfo("Frozen Model Created", f"Frozen: {frozen.frozen_model_id}")
+
+            self.frame.after(0, _done)
+
+        self.dashboard.executor.submit(_run)
+
+    def _evaluate_forward_action(self) -> None:
+        fid = self.fwd_model_combo.get().strip()
+        eval_id = self.fwd_eval_combo.get().strip()
+        if not fid or not eval_id:
+            messagebox.showwarning(
+                "Selection Required", "Select both a frozen model and an R2 dataset."
+            )
+            return
+
+        def _run() -> None:
+            res = evaluate_frozen_model_incremental(self.root, fid, eval_id)
+
+            def _done() -> None:
+                self._refresh_forward_models(select_id=fid)
+                messagebox.showinfo(
+                    "Forward Evaluation Complete",
+                    f"Evaluated {res.newly_evaluated_count} new observations "
+                    f"(skipped {res.skipped_duplicate_count} duplicates).\n"
+                    f"Decision: {res.decision.decision.value}",
+                )
+
+            self.frame.after(0, _done)
+
+        self.dashboard.executor.submit(_run)
+
+    def _export_forward_action(self) -> None:
+        fid = self.fwd_model_combo.get().strip()
+        if not fid:
+            return
+        out = export_forward_evidence(self.root, fid)
+        messagebox.showinfo("Evidence Exported", f"Exported forward evidence to:\n{out}")

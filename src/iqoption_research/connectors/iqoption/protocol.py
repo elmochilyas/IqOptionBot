@@ -484,6 +484,11 @@ def validate_outgoing_frame(frame: dict[str, Any]) -> None:
 
 SPOT_ALLOWED_ACTIVE_IDS: Final[tuple[int, ...]] = (1,)
 SPOT_ALLOWED_TIMEFRAMES: Final[tuple[int, ...]] = (60, 300, 900)
+OPTIONS_PRODUCT_RESEARCH_ACTIVE_IDS: Final[tuple[int, ...]] = (1861, 1862, 1865, 1867)
+MULTI_ASSET_RESEARCH_ACTIVE_IDS: Final[tuple[int, ...]] = (
+    *SPOT_ALLOWED_ACTIVE_IDS,
+    *OPTIONS_PRODUCT_RESEARCH_ACTIVE_IDS,
+)
 DIAGNOSTIC_PROBE_ACTIVE_IDS: Final[tuple[int, ...]] = (1, 1861, 1862, 1865, 1867)
 DIAGNOSTIC_PROBE_MAX_COUNT: Final[int] = 20
 

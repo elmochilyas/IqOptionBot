@@ -33,12 +33,13 @@ BROKER_QUOTE_DISCLAIMER: Final[str] = (
 class Instrument:
     """A research instrument with explicit identity and OTC classification."""
 
-    symbol: str  # Canonical uppercase name, e.g. "EURUSD", "EURUSD_OTC"
+    symbol: str  # Canonical uppercase name, e.g. "EURUSD", "EURUSD_OTC", "EURUSD_OP"
     active_id: int  # Broker active ID
     display_name: str  # Human-readable label
-    pip_size: float = 0.0001
+    pip_size: float | None = 0.0001
     digits: int = 5
     is_otc: bool = False
+    product_classification: str = "SPOT"  # "SPOT" | "OPTIONS_PRODUCT" | "OTC"
     supported_sizes: tuple[CandleSize, ...] = tuple(CandleSize)
     source_venue: str = "iqoption"
     mapping_provenance: str = MAPPING_PROVENANCE_REF
@@ -77,14 +78,77 @@ EURUSD_OTC: Final[Instrument] = Instrument(
     pip_size=0.0001,
     digits=5,
     is_otc=True,
+    product_classification="OTC",
     source_venue="iqoption_otc_synthetic",
     mapping_provenance=MAPPING_PROVENANCE_REF,
+)
+
+OPTIONS_MARKET_DATA_PROVENANCE: Final[str] = (
+    "Discovered via get-initialization-data (2026-12-01) and bounded M1 probes; "
+    "options-product market-data stream distinct from underlying Spot. "
+    "Candle response envelopes omit active_id (correlated request_id provenance only)."
+)
+
+EURUSD_OP: Final[Instrument] = Instrument(
+    symbol="EURUSD_OP",
+    active_id=1861,
+    display_name="EUR/USD (Options Product)",
+    pip_size=None,
+    digits=6,
+    is_otc=False,
+    product_classification="OPTIONS_PRODUCT",
+    supported_sizes=(CandleSize.MIN_1,),
+    source_venue="iqoption_options_market_data",
+    mapping_provenance=OPTIONS_MARKET_DATA_PROVENANCE,
+)
+
+EURGBP_OP: Final[Instrument] = Instrument(
+    symbol="EURGBP_OP",
+    active_id=1862,
+    display_name="EUR/GBP (Options Product)",
+    pip_size=None,
+    digits=6,
+    is_otc=False,
+    product_classification="OPTIONS_PRODUCT",
+    supported_sizes=(CandleSize.MIN_1,),
+    source_venue="iqoption_options_market_data",
+    mapping_provenance=OPTIONS_MARKET_DATA_PROVENANCE,
+)
+
+USDJPY_OP: Final[Instrument] = Instrument(
+    symbol="USDJPY_OP",
+    active_id=1865,
+    display_name="USD/JPY (Options Product)",
+    pip_size=None,
+    digits=4,
+    is_otc=False,
+    product_classification="OPTIONS_PRODUCT",
+    supported_sizes=(CandleSize.MIN_1,),
+    source_venue="iqoption_options_market_data",
+    mapping_provenance=OPTIONS_MARKET_DATA_PROVENANCE,
+)
+
+GBPUSD_OP: Final[Instrument] = Instrument(
+    symbol="GBPUSD_OP",
+    active_id=1867,
+    display_name="GBP/USD (Options Product)",
+    pip_size=None,
+    digits=6,
+    is_otc=False,
+    product_classification="OPTIONS_PRODUCT",
+    supported_sizes=(CandleSize.MIN_1,),
+    source_venue="iqoption_options_market_data",
+    mapping_provenance=OPTIONS_MARKET_DATA_PROVENANCE,
 )
 
 # Registry store
 SUPPORTED_INSTRUMENTS: Final[dict[str, Instrument]] = {
     "EURUSD": EURUSD,
     "EURUSD_OTC": EURUSD_OTC,
+    "EURUSD_OP": EURUSD_OP,
+    "EURGBP_OP": EURGBP_OP,
+    "USDJPY_OP": USDJPY_OP,
+    "GBPUSD_OP": GBPUSD_OP,
 }
 
 # Active ID reverse lookup
@@ -137,6 +201,8 @@ class InstrumentRegistry:
             base = cleaned.replace("OTC", "")
             if base == "EURUSD":
                 return "EURUSD_OTC"
+        elif cleaned in {"EURUSDOP", "EURGBPOP", "USDJPYOP", "GBPUSDOP"}:
+            return f"{cleaned[:-2]}_OP"
         else:
             if cleaned == "EURUSD":
                 return "EURUSD"

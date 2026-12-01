@@ -233,12 +233,15 @@ def _walk_forward_arm(
             )
             cal = ProbabilityCalibrator(method=method)
             cal.fit(raw_cal, y_cal)
-            probs = cal.calibrate(raw_val_probs)
+            probs_2d = np.asarray(cal.calibrate(raw_val_probs), dtype=np.float64)
         else:
-            probs = raw_val_probs
+            probs_2d = np.asarray(raw_val_probs, dtype=np.float64)
+
+        probs = probs_2d[:, 1] if probs_2d.ndim == 2 else probs_2d
 
         base_model = MajorityClassModel().fit(X_fit, y_fit, feature_names=feature_names)
-        base_probs = base_model.predict_proba(X_val)
+        base_probs_2d = np.asarray(base_model.predict_proba(X_val), dtype=np.float64)
+        base_probs = base_probs_2d[:, 1] if base_probs_2d.ndim == 2 else base_probs_2d
         base_dirs = (base_probs >= 0.5).astype(np.int64)
 
         all_probs.append(np.asarray(probs, dtype=np.float64))

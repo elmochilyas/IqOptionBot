@@ -434,35 +434,43 @@ def evaluate_frozen_model_incremental(
     end_excl = 0
     min_eval_ts = cal_to_ts + (horizon_bars + 5) * 60
     tf_sec = int(eval_snap.manifest.candle_size_seconds)
+    eval_start_idx = max(0, ctx_offset - horizon_bars)
+    recovered_boundary_count = 0
 
-    for idx in range(ctx_offset, len(candles)):
+    for idx in range(eval_start_idx, len(candles)):
         dts = int(feat_matrix.timestamps[idx])
         is_warmup = bool(feat_matrix.warmup_mask[idx])
         is_t_valid = bool(target_valid_all[idx])
-        if is_warmup:
-            warmup_excl += 1
-        if not is_t_valid:
-            if idx + horizon_bars >= len(candles):
-                end_excl += 1
-            elif (
-                candles[idx + horizon_bars].from_ts - candles[idx].from_ts
-            ) != horizon_bars * tf_sec:
-                gaps_excl += 1
-            else:
-                ties_excl += 1
+        if idx >= ctx_offset:
+            if is_warmup:
+                warmup_excl += 1
+            if not is_t_valid:
+                if idx + horizon_bars >= len(candles):
+                    end_excl += 1
+                elif (
+                    candles[idx + horizon_bars].from_ts - candles[idx].from_ts
+                ) != horizon_bars * tf_sec:
+                    gaps_excl += 1
+                else:
+                    ties_excl += 1
         if not bool(valid_mask_all[idx]):
             continue
         if dts < min_eval_ts:
-            skipped_min_ts += 1
+            if idx >= ctx_offset:
+                skipped_min_ts += 1
             continue
         if dts in seen_ts:
-            skipped_dup += 1
+            if idx >= ctx_offset:
+                skipped_dup += 1
             continue
+        if idx < ctx_offset:
+            recovered_boundary_count += 1
         eligible_indices.append(idx)
 
     exclusion_breakdown = {
         "batch_total_candles": len(batch_candles),
         "context_prepended_candles": ctx_offset,
+        "recovered_boundary_count": recovered_boundary_count,
         "warmup_excluded": warmup_excl,
         "target_ties_excluded": ties_excl,
         "target_gaps_excluded": gaps_excl,

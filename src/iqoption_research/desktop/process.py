@@ -256,12 +256,53 @@ class SessionProcess:
     def live_state(self) -> dict[str, Any]:
         if self.child is None:
             return {**self.last_state, "connection": "DISCONNECTED"}
+        if self.child.poll() is not None:
+            # Child exited before poll() reaped it; never report stale CONNECTED.
+            return {
+                **self.last_state,
+                "connection": "FAILED"
+                if str(self.last_state.get("connection", "")).upper() == "FAILED"
+                else "DISCONNECTED",
+                "stale_process": True,
+            }
+        raw_state: dict[str, Any] = {}
         if self.control is not None:
             try:
-                return dict(json.loads((self.control / "status.json").read_text(encoding="utf-8")))
+                loaded = json.loads((self.control / "status.json").read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw_state = loaded
             except (OSError, ValueError, TypeError):
-                pass
-        return {"connection": "STARTING" if self.kind != "account-entry" else "DISCONNECTED"}
+                raw_state = {}
+        if self.stopping_at is not None:
+            return {**raw_state, "connection": "STOPPING"}
+        if self.kind == "account-entry":
+            return {**raw_state, "connection": "DISCONNECTED"}
+
+        conn_raw = str(raw_state.get("connection") or "").upper()
+        if conn_raw in (
+            "CONNECTED",
+            "CONNECTING",
+            "RECONNECTING",
+            "STOPPING",
+            "FAILED",
+            "DISCONNECTED",
+        ):
+            conn = conn_raw
+        elif conn_raw == "STARTING":
+            conn = "CONNECTING"
+        else:
+            conn = "CONNECTING"
+
+        # Detect stale worker status heartbeat (> 90s old) if updated_at_ts is provided.
+        updated_ts = raw_state.get("updated_at_ts")
+        if (
+            conn == "CONNECTED"
+            and isinstance(updated_ts, (int, float))
+            and (time.time() - float(updated_ts)) > 90.0
+        ):
+            return {**raw_state, "connection": "RECONNECTING", "stale_status": True}
+
+        return {**raw_state, "connection": conn}
 
     def _launch(self, args: list[str], control: Path, kind: str) -> None:
         self.require_idle()

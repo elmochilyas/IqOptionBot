@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import tkinter as tk
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -12,12 +13,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from iqoption_research.desktop.collection_center_panel import CollectionCenterPanel
+from iqoption_research.desktop.collection_jobs_panel import CollectionJobsPanel
 from iqoption_research.desktop.core import STUDY, require_slot, slot_used, slots
 from iqoption_research.desktop.data_library_panel import DataLibraryPanel
 from iqoption_research.desktop.diagnostics_panel import ModelDiagnosticsPanel
 from iqoption_research.desktop.execution_center_panel import ExecutionCenterPanel
 from iqoption_research.desktop.laboratory_panel import ModelLaboratoryPanel
-from iqoption_research.desktop.overview_panel import OverviewPanel
+from iqoption_research.desktop.overview_panel import OverviewPanel, read_overview_snapshot
 from iqoption_research.desktop.process import SessionProcess, refresh
 from iqoption_research.desktop.settings_panel import SettingsPanel
 from iqoption_research.desktop.shadow_panel import ShadowEvaluationPanel
@@ -177,6 +179,7 @@ class Dashboard:
         # 1. Overview
         self.overview_panel = OverviewPanel(self.workspace_host, on_navigate=self.navigate)
         self._workspaces["Overview"] = self.overview_panel
+        self._overview_future: Future[dict[str, Any]] | None = None
 
         # 2. Data Collection (Historical Backfill + Continuous Live Collection)
         self.collection_notebook = ttk.Notebook(self.workspace_host)
@@ -195,6 +198,8 @@ class Dashboard:
             account_notebook=self.accounts_notebook,
             collector_notebook=self.collection_notebook,
         )
+        self.collection_jobs = CollectionJobsPanel(self.collection_notebook, dashboard=self)
+        self.collection_notebook.add(self.collection_jobs, text="Collection Jobs")
         self._workspaces["Accounts"] = self.accounts_notebook
         self._workspaces["Data Library"] = self.data_library
 
@@ -336,6 +341,11 @@ class Dashboard:
             button = getattr(self, "refresh_button", None)
             if button is not None:
                 button.state(["disabled"])
+        self.refresh_overview()
+
+    def refresh_overview(self) -> None:
+        if getattr(self, "_overview_future", None) is None and not getattr(self, "closing", False):
+            self._overview_future = self.executor.submit(read_overview_snapshot, self.root)
 
     def start(self) -> None:
         if hasattr(self, "workstation") and self.workstation.busy():
@@ -386,25 +396,48 @@ class Dashboard:
         self._finalize_close()
 
     def sync_account_header(self) -> None:
-        """Synchronize the global header and overview from the authoritative account selection."""
+        """Synchronize the global header and overview from the authoritative account and process state."""
         ws = getattr(self, "workstation", None)
-        if ws is None:
-            return
-        sel = ws.selection
-        label = sel.accounts.get(sel.selected) if sel.selected else None
+        sel = ws.selection if ws is not None else None
+        label = sel.accounts.get(sel.selected) if (sel is not None and sel.selected) else None
+        live = self.process.live_state()
+        conn = str(live.get("connection", "DISCONNECTED")).upper()
+        active_child = self.process.child is not None
+        active_kind = self.process.kind if active_child else "idle"
+
         if hasattr(self, "hdr_account"):
-            self.hdr_account.configure(
-                text=f"Account: {label} (Not connected)" if label else "Account: None"
-            )
-        conn = self.process.live_state().get("connection", "DISCONNECTED")
+            if not label:
+                acct_text = "Account: None"
+            elif active_child and conn == "CONNECTED":
+                acct_text = f"Account: {label} (Connected · {active_kind})"
+            elif active_child and conn in ("CONNECTING", "RECONNECTING", "STOPPING"):
+                acct_text = f"Account: {label} ({conn.title()})"
+            elif conn == "FAILED":
+                acct_text = f"Account: {label} (Failed)"
+            else:
+                acct_text = f"Account: {label} (Saved · Offline)"
+            self.hdr_account.configure(text=acct_text)
+
         if hasattr(self, "hdr_conn"):
-            tone = "success" if conn == "CONNECTED" else "neutral"
+            tone = {
+                "CONNECTED": "success",
+                "CONNECTING": "warning",
+                "RECONNECTING": "warning",
+                "STOPPING": "warning",
+                "FAILED": "error",
+            }.get(conn, "neutral")
             self.hdr_conn.set(conn, state=tone)
+
         if hasattr(self, "overview_panel"):
-            self.overview_panel.update_state({
-                "accounts_count": len(sel.accounts),
-                "selected_account": label or "None",
-            })
+            overview_state: dict[str, Any] = {
+                "connection": conn,
+                "active_job": active_kind if active_child else None,
+                "active_job_state": conn if active_child else "Idle",
+            }
+            if sel is not None:
+                overview_state["accounts_count"] = len(sel.accounts)
+                overview_state["selected_account"] = label or "None"
+            self.overview_panel.update_state(overview_state)
 
     def render(self) -> None:
         if self.snapshot is None:
@@ -557,6 +590,12 @@ class Dashboard:
         self.clock.configure(
             text=f"{now:%H:%M:%S} UTC · {now.astimezone(self.local_zone):%H:%M} Local"
         )
+        self.sync_account_header()
+        ov_fut = getattr(self, "_overview_future", None)
+        if ov_fut is not None and ov_fut.done():
+            self._overview_future = None
+            with contextlib.suppress(Exception):
+                self.overview_panel.apply_snapshot(ov_fut.result())
         if self.pending is not None and self.pending.done():
             try:
                 self.snapshot = self.pending.result()

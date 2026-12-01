@@ -668,6 +668,21 @@ class CollectionCenterPanel:
             self._log(f"Planning failed: {exc}")
             return
 
+        if e_dt <= s_dt:
+            msg = "End UTC must be strictly after Start UTC."
+            messagebox.showerror("Planning Error", msg)
+            self._log(f"Planning failed: {msg}")
+            return
+        max_closed = datetime.now(UTC) - timedelta(seconds=tf)
+        if e_dt > max_closed:
+            msg = (
+                "Future or incomplete candle range rejected: End UTC must be at or before "
+                f"the last closed candle ({max_closed.strftime('%Y-%m-%d %H:%M:%S UTC')})."
+            )
+            messagebox.showerror("Planning Error", msg)
+            self._log(f"Planning failed: {msg}")
+            return
+
         selected_account_label = self.combo_account.get()
         selected_account_id = self._accounts_map.get(selected_account_label)
         request: tuple[str, str, str, int] = (symbol, s_dt.isoformat(), e_dt.isoformat(), tf)
@@ -1348,6 +1363,14 @@ class CollectionCenterPanel:
         if data_lib is not None and hasattr(data_lib, "refresh"):
             with contextlib.suppress(Exception):
                 data_lib.refresh(select_snapshot_id=snap_id)
+        jobs_panel = getattr(self.dashboard, "collection_jobs", None)
+        if jobs_panel is not None and hasattr(jobs_panel, "refresh"):
+            with contextlib.suppress(Exception):
+                jobs_panel.refresh()
+        ov_refresh = getattr(self.dashboard, "refresh_overview", None)
+        if callable(ov_refresh):
+            with contextlib.suppress(Exception):
+                ov_refresh()
         ws = getattr(self.dashboard, "workstation", None)
         if ws is not None and hasattr(ws, "refresh"):
             with contextlib.suppress(Exception):

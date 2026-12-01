@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -813,3 +814,76 @@ def test_gap_aware_sunday_reopen_policy_rejects_intraday_unexplained_gaps() -> N
         ],
     }
     assert gap_aware_development_eligible(rep_intraday) is False
+
+
+def test_desktop_run_multi_asset_ab_button_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the real ModelLaboratoryPanel.btn_multi_asset_ab callback end-to-end."""
+    import time
+    import tkinter as tk
+    from concurrent.futures import ThreadPoolExecutor
+    from tkinter import ttk
+
+    from iqoption_research.desktop.laboratory_panel import ModelLaboratoryPanel, messagebox
+
+    start_ts = int(datetime(2026, 11, 2, 0, 0, tzinfo=UTC).timestamp())
+    n = 900
+    eur_c = _make_candles("EURUSD", 1, start_ts, n, base_price=1.10, seed=41)
+    gbp_c = _make_candles("GBPUSD_OP", 1867, start_ts, n, base_price=1.27, seed=42)
+    jpy_c = _make_candles("USDJPY_OP", 1865, start_ts, n, base_price=150.0, seed=43)
+
+    s_eur = _register_snapshot(tmp_path, "rds_ui_eur", eur_c)
+    s_gbp = _register_snapshot(tmp_path, "rds_ui_gbp_op", gbp_c)
+    s_jpy = _register_snapshot(tmp_path, "rds_ui_jpy_op", jpy_c)
+    bundle = build_synchronized_multi_asset_dataset(tmp_path, s_eur, [s_gbp, s_jpy], save=True)
+
+    root = tk.Tk()
+    root.withdraw()
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        nb = ttk.Notebook(root)
+        dash = SimpleNamespace(root=tmp_path, executor=executor, window=root)
+
+        info_calls: list[tuple[str, str]] = []
+        err_calls: list[tuple[str, str]] = []
+        warn_calls: list[tuple[str, str]] = []
+        monkeypatch.setattr(messagebox, "askyesno", lambda _t, _m: True)
+        monkeypatch.setattr(messagebox, "showinfo", lambda t, m: info_calls.append((t, m)))
+        monkeypatch.setattr(messagebox, "showerror", lambda t, m: err_calls.append((t, m)))
+        monkeypatch.setattr(messagebox, "showwarning", lambda t, m: warn_calls.append((t, m)))
+
+        panel = ModelLaboratoryPanel(dash, nb)
+        # Drain initial _read_offline_data future from __init__
+        init_deadline = time.monotonic() + 10.0
+        while panel.busy() and time.monotonic() < init_deadline:
+            root.update()
+            panel.tick()
+            time.sleep(0.02)
+
+        panel.btn_multi_asset_ab.invoke()
+        assert not warn_calls, f"Unexpected busy/warning dialog: {warn_calls}"
+        assert panel.sub_notebook.index(panel.sub_notebook.select()) == 1
+        assert panel.active_future is not None
+
+        deadline = time.monotonic() + 30.0
+        while panel.active_future is not None and time.monotonic() < deadline:
+            root.update()
+            panel.tick()
+            time.sleep(0.05)
+
+        assert not err_calls, f"Unexpected errors: {err_calls}"
+        assert panel.active_future is None
+        assert float(panel.train_progress["value"]) == 100.0
+        assert len(info_calls) == 1
+        assert bundle.manifest.aligned_dataset_id in info_calls[0][1]
+        assert "logistic_regression" in info_calls[0][1]
+        assert "random_forest" in info_calls[0][1]
+
+        comp_dirs = list((tmp_path / "data" / "multi_asset_comparisons").glob("macomp_*"))
+        assert len(comp_dirs) == 1
+        assert (comp_dirs[0] / "comparison_summary.json").is_file()
+    finally:
+        executor.shutdown(wait=False)
+        with contextlib.suppress(tk.TclError):
+            nb.destroy()

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -322,6 +323,8 @@ def run_controlled_multi_asset_comparison(
     confidence_threshold: float = 0.55,
     payout_rate: float = DEFAULT_HYPOTHETICAL_PAYOUT,
     seed: int = 42,
+    progress_callback: Callable[[int, int, str, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> ControlledMultiAssetComparisonReport:
     """Execute predefined Arm A vs Arm B controlled comparison on identical timestamps."""
     for mf in model_families:
@@ -358,8 +361,15 @@ def run_controlled_multi_asset_comparison(
 
     raw_rows: list[dict[str, Any]] = []
     raw_p_vals: list[float | None] = []
+    total_steps = len(model_families) * 2
+    step_idx = 0
 
     for mf in model_families:
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("Cancelled by operator.")
+        step_idx += 1
+        if progress_callback is not None:
+            progress_callback(step_idx, total_steps, mf, "Arm A (EURUSD-only)")
         probs_a, y_a, ts_a, folds_a, base_a = _walk_forward_arm(
             X_a,
             y,
@@ -371,6 +381,11 @@ def run_controlled_multi_asset_comparison(
             calibration_method=calibration_method,
             seed=seed,
         )
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("Cancelled by operator.")
+        step_idx += 1
+        if progress_callback is not None:
+            progress_callback(step_idx, total_steps, mf, "Arm B (EURUSD + Cross-Asset)")
         probs_b, y_b, ts_b, folds_b, base_b = _walk_forward_arm(
             X_b,
             y,

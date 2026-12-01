@@ -12,7 +12,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -332,6 +332,11 @@ def load_synchronized_multi_asset_dataset(
                 f"Source snapshot SHA-256 mismatch for {sym}: "
                 f"expected {info['sha256_checksum']}, got {actual_sha}"
             )
+    bundle.manifest = replace(
+        bundle.manifest,
+        aligned_dataset_id=str(doc["aligned_dataset_id"]),
+        created_at_utc=str(doc["created_at_utc"]),
+    )
     return bundle
 
 

@@ -37,6 +37,7 @@ from iqoption_research.ml.laboratory import (
     ExperimentResult,
     ModelLaboratory,
 )
+from iqoption_research.ml.multi_asset_comparison import ControlledMultiAssetComparisonReport
 from iqoption_research.ml.partitions import PartitionManifest
 from iqoption_research.ml.prediction_evidence import (
     compute_selective_diagnostics,
@@ -75,6 +76,7 @@ class ModelLaboratoryPanel:
         self.candidate_models: list[dict[str, Any]] = []
         self.active_future: Future[Any] | None = None
         self.is_cancelled = False
+        self._pending_ab_progress: list[tuple[int, int, str, str, float]] = []
         self._staged_plan: ExperimentPlan | None = None
         self._last_suite_summary: ExperimentSuiteSummary | None = None
         self._last_decisions: list[tuple[str, ResearchDecisionReport]] = []
@@ -734,6 +736,17 @@ class ModelLaboratoryPanel:
         phase45_panel = getattr(self, "phase45_panel", None)
         if phase45_panel is not None:
             phase45_panel.tick()
+        while self._pending_ab_progress:
+            step, total, mf, arm_name, elapsed = self._pending_ab_progress.pop(0)
+            pct = int((step / max(1, total)) * 100)
+            self.train_progress.configure(value=pct)
+            self.train_status_label.configure(
+                text=f"[{step}/{total}] {mf} · {arm_name} · elapsed {elapsed:.1f}s"
+            )
+            self._append_log(
+                self.train_log_text,
+                f"  [{step}/{total}] {mf} | {arm_name} | elapsed={elapsed:.1f}s",
+            )
         if self.active_future is None or not self.active_future.done():
             return
 
@@ -863,11 +876,49 @@ class ModelLaboratoryPanel:
                 self._update_candidate_review_from_suite(result)
                 self.refresh()
 
+            elif isinstance(result, ControlledMultiAssetComparisonReport):
+                self.btn_start_train.state(["!disabled"])
+                self.btn_run_suite.state(["!disabled"])
+                if getattr(self, "btn_multi_asset_ab", None) is not None:
+                    self.btn_multi_asset_ab.state(["!disabled"])
+                self.btn_cancel_train.state(["disabled"])
+                self.train_progress["value"] = 100
+                self.train_status_label.configure(
+                    text=(
+                        f"Multi-Asset Arm A/B Complete: {result.comparison_id} | "
+                        f"Verdict: {result.verdict}"
+                    )
+                )
+                lines = [
+                    "\n>>> Multi-Asset Arm A vs Arm B Comparison Complete!",
+                    f"Comparison ID: {result.comparison_id}",
+                    f"Aligned Dataset: {result.aligned_dataset_id}",
+                    f"Eligible H1 Observations: {result.eligible_observations:,}",
+                    f"Verdict: {result.verdict}",
+                    f"Saved Artifact: {result.output_dir}\\comparison_summary.json",
+                ]
+                for row in result.rows:
+                    lines.append(
+                        f"  {row.model_family}: "
+                        f"Arm A (AUC={row.arm_a.roc_auc:.4f}, LogLoss={row.arm_a.log_loss_value:.4f}, "
+                        f"Brier={row.arm_a.brier_score:.5f}, EV={row.arm_a.expected_value_at_payout:+.4f}) | "
+                        f"Arm B (AUC={row.arm_b.roc_auc:.4f}, LogLoss={row.arm_b.log_loss_value:.4f}, "
+                        f"Brier={row.arm_b.brier_score:.5f}, EV={row.arm_b.expected_value_at_payout:+.4f}) | "
+                        f"dBrier={row.delta_brier:+.5f}, Holm_p={row.holm_adjusted_p}"
+                    )
+                self._append_log(self.train_log_text, "\n".join(lines) + "\n")
+                messagebox.showinfo(
+                    "Multi-Asset Arm A vs Arm B Complete",
+                    "\n".join(lines[1:]),
+                )
+
         except Exception as exc:  # noqa: BLE001
             self.btn_prepare_snapshot.state(["!disabled"])
             self.btn_audit_data.state(["!disabled"])
             self.btn_start_train.state(["!disabled"])
             self.btn_run_suite.state(["!disabled"])
+            if getattr(self, "btn_multi_asset_ab", None) is not None:
+                self.btn_multi_asset_ab.state(["!disabled"])
             self.btn_cancel_train.state(["disabled"])
             self.train_status_label.configure(text=f"Failed: {type(exc).__name__}: {exc}")
             self._append_log(self.train_log_text, f"\n[ERROR] {type(exc).__name__}: {exc}")
@@ -1911,8 +1962,11 @@ class ModelLaboratoryPanel:
         messagebox.showinfo("Evidence Exported", f"Exported forward evidence to:\n{out}")
 
     def _run_multi_asset_ab(self) -> None:
-        """Run controlled Arm A vs Arm B comparison on the latest aligned multi-asset bundle."""
+        """Run controlled Arm A vs Arm B comparison via Experiment Runner background executor."""
+        import time
+
         from iqoption_research.ml.multi_asset_comparison import (
+            SUPPORTED_COMPARISON_FAMILIES,
             run_controlled_multi_asset_comparison,
         )
         from iqoption_research.research.multi_asset_dataset import (
@@ -1920,35 +1974,76 @@ class ModelLaboratoryPanel:
             load_synchronized_multi_asset_dataset,
         )
 
-        root = self._workspace_root()
-        manifests = list_synchronized_multi_asset_datasets(root)
+        if self.busy():
+            messagebox.showwarning("Busy", "Another laboratory task is currently running.")
+            return
+
+        try:
+            manifests = list_synchronized_multi_asset_datasets(self.root)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Aligned Dataset Discovery Error", f"{type(exc).__name__}: {exc}")
+            return
+
         if not manifests:
             messagebox.showinfo(
                 "No Aligned Multi-Asset Dataset",
                 "Build a synchronized multi-asset dataset in Data Library first.",
             )
             return
-        latest = manifests[-1]
-        try:
-            bundle = load_synchronized_multi_asset_dataset(
-                root, latest.aligned_dataset_id, purpose="DEVELOPMENT"
-            )
-            report = run_controlled_multi_asset_comparison(root, bundle)
-        except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("Multi-Asset Comparison Error", str(exc))
+
+        selected_snap = self.snapshot_combo.get().strip()
+        matching = [
+            m
+            for m in manifests
+            if selected_snap
+            and m.source_snapshots.get(m.target_symbol, {}).get("snapshot_id") == selected_snap
+        ]
+        chosen = matching[-1] if matching else manifests[-1]
+
+        confirm_msg = (
+            f"Aligned Dataset: {chosen.aligned_dataset_id}\n"
+            f"Target: {chosen.target_symbol} | Auxiliary: {', '.join(chosen.auxiliary_symbols)}\n"
+            f"Common Aligned Bars: {chosen.common_eligible_count:,}\n"
+            f"Models: {', '.join(SUPPORTED_COMPARISON_FAMILIES)}\n"
+            f"Horizon: H1 | Calibration: sigmoid | Threshold: 0.55\n\n"
+            "Proceed to Experiment Runner and execute Arm A vs Arm B comparison?"
+        )
+        if not messagebox.askyesno("Confirm Multi-Asset Arm A/B Comparison", confirm_msg):
             return
 
-        lines = [
-            f"Comparison ID: {report.comparison_id}",
-            f"Aligned Dataset: {report.aligned_dataset_id}",
-            f"Eligible Observations: {report.eligible_observations}",
-            f"Verdict: {report.verdict}",
-            "",
-        ]
-        for row in report.rows:
-            lines.append(
-                f"{row.model_family}: Arm A AUC={row.arm_a.roc_auc:.4f} EV={row.arm_a.expected_value_at_payout:+.4f} | "
-                f"Arm B AUC={row.arm_b.roc_auc:.4f} EV={row.arm_b.expected_value_at_payout:+.4f} | "
-                f"ΔBrier={row.delta_brier:+.5f} Holm_p={row.holm_adjusted_p}"
+        self.sub_notebook.select(1)
+        self.is_cancelled = False
+        self.btn_start_train.state(["disabled"])
+        self.btn_run_suite.state(["disabled"])
+        if getattr(self, "btn_multi_asset_ab", None) is not None:
+            self.btn_multi_asset_ab.state(["disabled"])
+        self.btn_cancel_train.state(["!disabled"])
+        self.train_progress["value"] = 0
+        self.train_status_label.configure(
+            text=f"Starting Multi-Asset Arm A/B on {chosen.aligned_dataset_id}..."
+        )
+        self._append_log(
+            self.train_log_text,
+            f"\n[MULTI-ASSET ARM A/B] Dataset: {chosen.aligned_dataset_id} "
+            f"(common_bars={chosen.common_eligible_count:,}, models={SUPPORTED_COMPARISON_FAMILIES})\n",
+        )
+
+        started_mono = time.monotonic()
+        self._pending_ab_progress.clear()
+
+        def _progress_cb(step: int, total: int, model_family: str, arm_name: str) -> None:
+            elapsed = time.monotonic() - started_mono
+            self._pending_ab_progress.append((step, total, model_family, arm_name, elapsed))
+
+        def _bg() -> ControlledMultiAssetComparisonReport:
+            bundle = load_synchronized_multi_asset_dataset(
+                self.root, chosen.aligned_dataset_id, purpose="DEVELOPMENT"
             )
-        messagebox.showinfo("Multi-Asset Arm A vs Arm B Complete", "\n".join(lines))
+            return run_controlled_multi_asset_comparison(
+                self.root,
+                bundle,
+                progress_callback=_progress_cb,
+                cancel_check=lambda: self.is_cancelled,
+            )
+
+        self.active_future = self.dashboard.executor.submit(_bg)

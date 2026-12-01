@@ -37,6 +37,7 @@ def _build_synthetic_defective_bundle(
     cal._slope = 1e-6
     cal._intercept = 0.24942771486393434
     cal._is_fitted = True
+    cal._fit_version = "1.0"
     cal._classes = np.array([0, 1])
     save_model_bundle(
         root,
@@ -44,6 +45,7 @@ def _build_synthetic_defective_bundle(
         calibrator=cal,
         metadata={
             "calibration_version": "1.0",
+            "model_provenance": "authentic_market_data",
             "metadata": {
                 "contract_hash": frozen_policy.PHASE30_CONTRACT_HASH,
                 "target_contract": {"confidence_threshold": 0.60},

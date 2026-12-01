@@ -395,7 +395,7 @@ def test_end_to_end_stage_run_experiment_runner_to_candidate_review(
     base_dir = tmp_path / "data" / "datasets"
     cat = DatasetCatalog(base_dir / "catalog.db")
     t0 = int(datetime(2026, 12, 1, 0, 0, tzinfo=UTC).timestamp())
-    candles = _make_synthetic_candles(t0, 1200)
+    candles = _make_synthetic_candles(t0, 1500)
     res = write_candles_parquet(candles, base_dir, source="iqoption", catalog=cat)
     p = Path(res.catalog_entry.file_path)
     if not p.is_absolute():
@@ -446,7 +446,11 @@ def test_end_to_end_stage_run_experiment_runner_to_candidate_review(
     assert "Authority: NONE" in review_text
     assert len(panel._last_decisions) == 2
     assert all(
-        d.decision != ResearchDecision.READY_FOR_INDEPENDENT_CONFIRMATION
+        d.decision
+        not in (
+            ResearchDecision.DEVELOPMENT_CANDIDATE,
+            ResearchDecision.READY_FOR_INDEPENDENT_CONFIRMATION,
+        )
         for _, d in panel._last_decisions
     )
 

@@ -752,9 +752,14 @@ def evaluate_research_decision(
         stab_val = eff_payout.fold_stability_ratio
         reasons.append(f"Fold stability ({stab_val:.2f}) < min ({crit.min_fold_stability:.2f}).")
 
-    paired_ok = paired is None or paired.statistically_significant_holm
-    if not paired_ok:
+    if paired is None:
+        paired_ok = False
+        reasons.append("Paired day-block statistical evidence is missing.")
+    elif not paired.statistically_significant_holm:
+        paired_ok = False
         reasons.append("Paired day-block comparison did not survive Holm-Bonferroni correction.")
+    else:
+        paired_ok = True
 
     gates = {
         "min_accepted_signals": True,

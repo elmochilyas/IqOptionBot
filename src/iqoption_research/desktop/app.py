@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from iqoption_research.desktop.collection_center_panel import CollectionCenterPanel
 from iqoption_research.desktop.core import STUDY, require_slot, slot_used, slots
+from iqoption_research.desktop.data_library_panel import DataLibraryPanel
 from iqoption_research.desktop.diagnostics_panel import ModelDiagnosticsPanel
 from iqoption_research.desktop.execution_center_panel import ExecutionCenterPanel
 from iqoption_research.desktop.laboratory_panel import ModelLaboratoryPanel
@@ -187,6 +188,7 @@ class Dashboard:
         # 3. Data Library & 7. Accounts (from WorkstationPanels)
         self.workstation_notebook = ttk.Notebook(self.workspace_host)
         self.accounts_notebook = ttk.Notebook(self.workspace_host)
+        self.data_library = DataLibraryPanel(self.workspace_host, dashboard=self)
         self.workstation = WorkstationPanels(
             self,
             self.workstation_notebook,
@@ -194,7 +196,7 @@ class Dashboard:
             collector_notebook=self.collection_notebook,
         )
         self._workspaces["Accounts"] = self.accounts_notebook
-        self._workspaces["Data Library"] = self.workstation_notebook
+        self._workspaces["Data Library"] = self.data_library
 
         # 4. AI Research
         self.ai_notebook = ttk.Notebook(self.workspace_host)

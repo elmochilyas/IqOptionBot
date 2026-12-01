@@ -401,12 +401,25 @@ class DataTable(ttk.Frame):
         if not selection:
             return None
         try:
-            index = int(selection[0].rsplit("_", 1)[-1])
+            index = int(selection[0].rsplit("_", 1)[-1].lstrip("r"))
         except ValueError:
             return None
         if 0 <= index < len(self._visible):
             return dict(self._visible[index])
         return None
+
+    def select_row(self, key: str, value: Any) -> bool:
+        """Select the first visible row where ``row.get(key) == value``."""
+        for index, row in enumerate(self._visible):
+            if row.get(key) == value:
+                iid = f"r{index}"
+                self._tree.selection_set(iid)
+                self._tree.focus(iid)
+                self._tree.see(iid)
+                if self._on_select is not None:
+                    self._on_select(dict(row))
+                return True
+        return False
 
     # --- internals --------------------------------------------------------
     def _clear_search(self) -> None:
@@ -419,12 +432,18 @@ class DataTable(ttk.Frame):
         visible = [
             r
             for r in self._rows
-            if not query or any(query in str(r.get(cid, "")).lower() for cid, _, _ in self._columns)
+            if not query
+            or any(query in str(r.get(cid, "")).lower() for cid, _, _ in self._columns)
+            or query in str(r.get("_search_blob", "")).lower()
         ]
         if self._sort_column:
             key = self._sort_column
+            sort_key = f"_{key}_sort"
             visible.sort(
-                key=lambda r: (r.get(key) is None, str(r.get(key, "")).lower()),
+                key=lambda r: (
+                    r.get(sort_key, r.get(key)) is None,
+                    r.get(sort_key) if sort_key in r else str(r.get(key, "")).lower(),
+                ),
                 reverse=self._sort_descending,
             )
         self._tree.delete(*self._tree.get_children())

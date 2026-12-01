@@ -515,6 +515,10 @@ class CollectionCenterPanel:
                 self.combo_account["values"] = ["No vault accounts (offline mode)"]
                 self.combo_account.current(0)
 
+    def select_job(self, job_id: str) -> None:
+        """Refresh jobs and select the requested job ID in the combo."""
+        self._refresh_jobs(select_job_id=job_id)
+
     def _refresh_jobs(self, select_job_id: str | None = None) -> None:
         with contextlib.suppress(Exception):
             jobs = self.coordinator.list_jobs()
@@ -1340,6 +1344,10 @@ class CollectionCenterPanel:
         if lab is not None and hasattr(lab, "refresh"):
             with contextlib.suppress(Exception):
                 lab.refresh(select_snapshot_id=snap_id)
+        data_lib = getattr(self.dashboard, "data_library", None)
+        if data_lib is not None and hasattr(data_lib, "refresh"):
+            with contextlib.suppress(Exception):
+                data_lib.refresh(select_snapshot_id=snap_id)
         ws = getattr(self.dashboard, "workstation", None)
         if ws is not None and hasattr(ws, "refresh"):
             with contextlib.suppress(Exception):

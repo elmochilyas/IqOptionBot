@@ -11,7 +11,6 @@ from tkinter import messagebox, ttk
 from typing import TYPE_CHECKING, Any
 
 from iqoption_research.auth.vault import WindowsCredentialVault
-from iqoption_research.market_data.collection_engine import collection_center_summary_text
 from iqoption_research.market_data.collection_policy import (
     CONTINUOUS_POLICY,
     LEGACY_POLICY,
@@ -21,7 +20,6 @@ from iqoption_research.market_data.extended import (
     ScheduledMarketClosure,
 )
 from iqoption_research.market_data.extended_store import library
-from iqoption_research.research.dataset_manager import ResearchDatasetManager
 
 if TYPE_CHECKING:
     from iqoption_research.desktop.app import Dashboard
@@ -150,7 +148,6 @@ class WorkstationPanels:
         self.stop_button.pack(side="left")
         self.collector_status = ttk.Label(collector, wraplength=1050, justify="left")
         self.collector_status.pack(anchor="w", pady=16)
-        self.library_text = dashboard.text_tab(notebook, "Data Library")
         self.refresh()
 
     def busy(self) -> bool:
@@ -190,11 +187,6 @@ class WorkstationPanels:
             "remembered": remembered,
             "message": message,
             "library": library(self.dashboard.root),
-            "historical_library": collection_center_summary_text(self.dashboard.root),
-            "snapshots": "\n".join(
-                f"{s.manifest.snapshot_id}: {s.manifest.total_candles:,} candles"
-                for s in ResearchDatasetManager(self.dashboard.root).list_snapshots()
-            ),
         }
 
     def refresh(self) -> None:
@@ -369,21 +361,9 @@ class WorkstationPanels:
                 if callable(sync):
                     sync()
                 self.loaded = True
-                self.dashboard.write(
-                    self.library_text,
-                    "OBSERVATION SESSION LIBRARY — not historical catalog or predictions\n\n"
-                    + (
-                        "\n\n".join(self.library_summary(row) for row in self.rows)
-                        if self.rows
-                        else "No collection sessions yet. No broker connection was opened."
-                    )
-                    + "\n\n"
-                    + result.get("historical_library", "")
-                    + "\n\nIMMUTABLE RESEARCH SNAPSHOTS\n"
-                    + result.get("snapshots", "")
-                    + "\n\nModel Laboratory → Refresh → Prepare Research Snapshot. "
-                    "Only eligible sources are merged; this does not authorize training.",
-                )
+                data_lib = getattr(self.dashboard, "data_library", None)
+                if data_lib is not None and hasattr(data_lib, "refresh"):
+                    data_lib.refresh()
                 if self.dashboard.snapshot is not None:
                     self.dashboard.render()
             except Exception as exc:  # noqa: BLE001

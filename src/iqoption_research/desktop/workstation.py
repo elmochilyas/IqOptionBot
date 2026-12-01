@@ -62,8 +62,15 @@ class WorkstationPanels:
         coll_host = collector_notebook or notebook
         self.account_frame = ttk.Frame(acct_host, padding=16)
         acct_host.add(self.account_frame, text="Accounts")
+        self.vault_available = True
         self.account_status = ttk.Label(self.account_frame, text=self.message, wraplength=1000)
         self.account_status.pack(anchor="w", pady=6)
+        self.vault_status_label = ttk.Label(
+            self.account_frame,
+            text="Credential Vault: Checking availability…",
+            wraplength=1000,
+        )
+        self.vault_status_label.pack(anchor="w", pady=(0, 6))
         self.account_list = ttk.Combobox(self.account_frame, state="readonly", width=68)
         self.account_list.pack(anchor="w", pady=8)
         self.account_list.bind("<<ComboboxSelected>>", self.select)
@@ -107,7 +114,7 @@ class WorkstationPanels:
         coll_host.add(collector, text="Continuous Live Collection")
         ttk.Label(
             collector,
-            text="Continuous Live Collection · regular EURUSD · M1",
+            text="Continuous Live Collection · Asset: EURUSD · Timeframe: 60s (M1) · Read-Only",
             font=("Segoe UI", 14, "bold"),
         ).pack(anchor="w")
         ttk.Label(
@@ -116,7 +123,8 @@ class WorkstationPanels:
             text=(
                 "Read-only sustained collection. Supports 30m-24h or Until manually stopped under "
                 "the Continuous Policy, or legacy Phase 38 (<=120m). Requires explicit Start; "
-                "no automatic restart after manual Stop."
+                "no automatic restart after manual Stop. Live observations are NOT automatically "
+                "research-eligible."
             ),
         ).pack(anchor="w", pady=8)
         bar = ttk.Frame(collector)
@@ -178,13 +186,16 @@ class WorkstationPanels:
                 store.remember(selected)
             accounts = {a.account_id: a.label for a in store.list_accounts()}
             remembered = store.remembered_account()
+            vault_available = True
             message = "Native Windows vault verified · passwords stay in the vault"
         except Exception as exc:  # noqa: BLE001 - no backend payloads in UI or logs
             accounts, remembered = {}, None
+            vault_available = False
             message = f"Vault unavailable or operation failed: {type(exc).__name__}"
         return {
             "accounts": accounts,
             "remembered": remembered,
+            "vault_available": vault_available,
             "message": message,
             "library": library(self.dashboard.root),
         }
@@ -194,6 +205,19 @@ class WorkstationPanels:
             self.future = self.dashboard.executor.submit(self._read)
 
     def select(self, _event: object = None) -> None:
+        if self.busy():
+            if self.selection.selected in self.selection.accounts:
+                self.account_list.current(
+                    list(self.selection.accounts).index(self.selection.selected)
+                )
+            else:
+                self.account_list.set("")
+            messagebox.showerror(
+                "Account selection",
+                "Account changes are blocked while a collector or foreground session is active.",
+                parent=self.dashboard.window,
+            )
+            return
         try:
             ids = list(self.selection.accounts)
             index = self.account_list.current()
@@ -340,6 +364,15 @@ class WorkstationPanels:
         if self.future is not None and self.future.done():
             try:
                 result = self.future.result()
+                self.vault_available = bool(result.get("vault_available", True))
+                if hasattr(self, "vault_status_label"):
+                    self.vault_status_label.configure(
+                        text=(
+                            "Credential Vault: Available (Windows Credential Vault · no plaintext storage)"
+                            if self.vault_available
+                            else f"Credential Vault: Unavailable — persistent password storage disabled ({result.get('message', '')})"
+                        )
+                    )
                 self.selection.accounts = result["accounts"]
                 self.message, self.rows = result["message"], result["library"]
                 if not self.loaded:
@@ -364,6 +397,12 @@ class WorkstationPanels:
                 data_lib = getattr(self.dashboard, "data_library", None)
                 if data_lib is not None and hasattr(data_lib, "refresh"):
                     data_lib.refresh()
+                coll_jobs = getattr(self.dashboard, "collection_jobs", None)
+                if coll_jobs is not None and hasattr(coll_jobs, "refresh"):
+                    coll_jobs.refresh()
+                ov_refresh = getattr(self.dashboard, "refresh_overview", None)
+                if callable(ov_refresh):
+                    ov_refresh()
                 if self.dashboard.snapshot is not None:
                     self.dashboard.render()
             except Exception as exc:  # noqa: BLE001
@@ -371,7 +410,10 @@ class WorkstationPanels:
             self.future = None
         busy = self.busy()
         for control in [*self.controls, self.remember_button]:
-            control.state(["disabled" if busy else "!disabled"])
+            if not self.vault_available and control is not self.controls[-1]:
+                control.state(["disabled"])
+            else:
+                control.state(["disabled" if busy else "!disabled"])
         self.account_list.configure(state="disabled" if busy else "readonly")
         self.duration.configure(state="disabled" if busy else "readonly")
         self.start_button.state([

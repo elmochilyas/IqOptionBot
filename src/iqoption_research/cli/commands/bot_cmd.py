@@ -1048,6 +1048,11 @@ def run_cmd(
         "--storage",
         help="Optional authentic dataset directory for offline replay",
     ),
+    desktop_shadow: bool = typer.Option(
+        False,
+        "--desktop-shadow",
+        help="Attach passive read-only desktop observation shadow validation to PAPER decisions",
+    ),
 ) -> None:
     """Run continuous bot loop with streaming inference and paper trading."""
     import asyncio
@@ -1099,6 +1104,7 @@ def run_cmd(
         observation_token=auth_token,
         max_runtime_seconds=max_seconds if max_seconds > 0 else None,
         impute_missing_quotes=impute_quotes,
+        desktop_observation_shadow=desktop_shadow,
     )
 
     runtime = ContinuousBotRuntime(config=runtime_cfg)

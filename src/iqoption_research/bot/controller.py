@@ -10,13 +10,21 @@ import json
 import logging
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from iqoption_research.bot.monitor import BotStatusMonitor, BotStatusSnapshot
+from iqoption_research.bot.persistence import (
+    LATEST_SESSION_FILENAME,
+    LATEST_SNAPSHOT_FILENAME,
+    atomic_write_json,
+    write_latest_pair,
+    write_latest_snapshot,
+)
 from iqoption_research.bot.session import DEFAULT_PREDICTION_BUFFER_SIZE, TradingSession
 from iqoption_research.execution.engine import (
     EngineStepResult,
@@ -84,6 +92,7 @@ class BotConfig:
     fixed_stake: float = 100.0
     risk_config: RiskConfig = field(default_factory=RiskConfig)
     observation_token: ObservationAuthorizationToken | None = None
+    refresh_local_simulation_verification: bool = True
     impute_missing_quotes: bool = False
     sessions_dir: Path | str = Path("data/bot_sessions")
 
@@ -106,6 +115,7 @@ class BotController:
         model_bundle: ModelBundle | None = None,
         inference_pipeline: ModelInferencePipeline | None = None,
         paper_engine: PaperTradingEngine | None = None,
+        paper_engine_observer: Callable[[PaperTradingEngine], PaperTradingEngine] | None = None,
         observation_adapter: MarketObservationAdapter | None = None,
         allow_actionable_signals: bool | None = None,
         session: TradingSession | None = None,
@@ -116,6 +126,8 @@ class BotController:
         self._state = BotState.IDLE
         self._started_at: float | None = None
         self._ingestion_blocked_reason: str | None = None
+        self._paper_decision_block_reason: str | None = None
+        self._termination_reason: str | None = None
         self.last_candle_provenance: str = "unknown"
 
         # Setup monitoring & session
@@ -238,6 +250,9 @@ class BotController:
             candle_size_seconds=self.config.candle_size_seconds,
             initial_balance=self.config.initial_balance,
             is_replay=(self.config.mode == BotMode.OFFLINE_REPLAY),
+            refresh_local_simulation_verification=(
+                self.config.refresh_local_simulation_verification
+            ),
             risk_config=self.config.risk_config,
             decision_config=decision_config,
         )
@@ -248,6 +263,8 @@ class BotController:
             risk_manager=self.risk_manager,
             signal_generator=_signal_bridge,
         )
+        if paper_engine_observer is not None:
+            self.engine = paper_engine_observer(self.engine)
 
     @property
     def state(self) -> BotState:
@@ -270,6 +287,48 @@ class BotController:
     @property
     def portfolio_balance(self) -> float:
         return self.engine.portfolio.current_balance
+
+    @property
+    def latest_session_path(self) -> Path:
+        """Latest-session pointer inside this controller's configured directory."""
+        return Path(self.config.sessions_dir) / LATEST_SESSION_FILENAME
+
+    @property
+    def latest_snapshot_path(self) -> Path:
+        """Latest-snapshot pointer inside this controller's configured directory."""
+        return Path(self.config.sessions_dir) / LATEST_SNAPSHOT_FILENAME
+
+    def _persist_terminal_pair(
+        self,
+        reason: str,
+        *,
+        last_error: str | None = None,
+        snapshot_overrides: dict[str, Any] | None = None,
+    ) -> None:
+        """Publish a complete terminal record without letting older sessions regress it."""
+        overrides = dict(snapshot_overrides or {})
+        overrides.setdefault("termination_reason", reason)
+        overrides.setdefault("last_error", last_error)
+        snapshot = self.get_status_snapshot(**overrides)
+        snapshot_data = snapshot.to_dict()
+        session_data = self.session.to_dict()
+        session_data.update({
+            "state": snapshot.state,
+            "mode": snapshot.mode,
+            "termination_reason": reason,
+            "last_error": last_error,
+        })
+        write_latest_pair(
+            self.config.sessions_dir,
+            session_payload=session_data,
+            snapshot_payload=snapshot_data,
+            session_id=self.session.session_id,
+            started_at_ts=self.session.started_at_ts,
+        )
+        try:
+            self.session.journal.save_jsonl()
+        except OSError as exc:
+            logger.warning("Failed to sync journal during terminal save: %s", exc)
 
     def start(self) -> None:
         """Start the bot and transition from IDLE/STOPPED -> RUNNING."""
@@ -309,25 +368,52 @@ class BotController:
             )
         self._state = BotState.RUNNING
 
-    def stop(self) -> None:
-        """Gracefully stop the bot and persist state snapshot."""
+    def stop(
+        self,
+        reason: str | None = None,
+        *,
+        snapshot_overrides: dict[str, Any] | None = None,
+    ) -> None:
+        """Gracefully stop the bot and persist a complete terminal snapshot."""
         self._state = BotState.STOPPING
         self._state = BotState.STOPPED
-        self.persist_snapshot()
-        self.session.save_to_disk()
+        final_reason = (
+            reason or self._termination_reason or "CLEAN_SHUTDOWN: Normal session completion"
+        )
+        self._termination_reason = final_reason
+        self._persist_terminal_pair(final_reason, snapshot_overrides=snapshot_overrides)
 
-    def emergency_stop(self, reason: str = "Emergency kill switch activated by operator") -> None:
+    def emergency_stop(
+        self,
+        reason: str = "Emergency kill switch activated by operator",
+        *,
+        snapshot_overrides: dict[str, Any] | None = None,
+    ) -> None:
         """Immediately trigger emergency kill switch, latch circuit breaker, and halt."""
         self.risk_manager.trigger_kill_switch(reason=reason)
         self._state = BotState.STOPPED
         self.monitor.record_error(f"EMERGENCY_STOP: {reason}")
-        self.persist_snapshot()
-        self.session.save_to_disk()
+        final_reason = f"EMERGENCY_STOP: {reason}"
+        self._termination_reason = final_reason
+        self._persist_terminal_pair(
+            final_reason, last_error=reason, snapshot_overrides=snapshot_overrides
+        )
 
-    def fail(self, reason: str) -> None:
-        """Record a terminal runtime failure without discarding diagnostics."""
+    def fail(
+        self,
+        reason: str,
+        *,
+        termination_reason: str | None = None,
+        snapshot_overrides: dict[str, Any] | None = None,
+    ) -> None:
+        """Record a terminal runtime failure and persist its full diagnostics."""
         self.monitor.record_error(reason)
         self._state = BotState.ERROR
+        final_reason = termination_reason or self._termination_reason or f"ERROR: {reason}"
+        self._termination_reason = final_reason
+        self._persist_terminal_pair(
+            final_reason, last_error=reason, snapshot_overrides=snapshot_overrides
+        )
 
     def block_ingestion(self, reason: str) -> None:
         """Block all new candle ingestion when feed health is no longer trustworthy."""
@@ -342,6 +428,27 @@ class BotController:
     def ingestion_blocked_reason(self) -> str | None:
         return self._ingestion_blocked_reason
 
+    def block_paper_decisions(self, reason: str) -> None:
+        """Gate PAPER decisions independently of observation and transport state.
+
+        Observation continues so a real completed candle can prove recovery. This
+        gate never touches the operator risk kill switch and cannot be cleared by
+        a successful transport reconnect alone.
+        """
+        self._paper_decision_block_reason = str(reason)
+
+    def unblock_paper_decisions(self) -> None:
+        """Allow PAPER decisions only after data readiness and operator authority."""
+        self._paper_decision_block_reason = None
+
+    @property
+    def paper_decision_block_reason(self) -> str | None:
+        return self._paper_decision_block_reason
+
+    @property
+    def paper_decision_permission(self) -> str:
+        return "BLOCKED" if self._paper_decision_block_reason else "ALLOWED"
+
     def warm_up(self, candles: list[Candle]) -> int:
         """Pre-warm feature buffer with authentic candles without emitting trades."""
         return self.engine.warm_up(candles)
@@ -351,13 +458,21 @@ class BotController:
         candle: Candle,
         *,
         now_ts: float | None = None,
+        persist_snapshot: bool = True,
     ) -> EngineStepResult | None:
         """Ingest candle through observation validation, ML inference, and execution."""
         if self._state != BotState.RUNNING:
             return None
 
-        if self._ingestion_blocked_reason is not None:
-            return None
+        # A latched watchdog or a completed-candle recovery gate blocks PAPER
+        # decisions, not observation itself. The feed must still be allowed to
+        # prove recovery with a genuine completed candle; otherwise recovery
+        # could never complete. Forming frames remain forming-only in the
+        # observation adapter and cannot satisfy this path.
+        execution_blocked = (
+            self._ingestion_blocked_reason is not None
+            or self._paper_decision_block_reason is not None
+        )
 
         # Live observation must be judged against the wall clock, never the candle's own
         # timestamp (which would make every candle look perfectly fresh). Replay stays
@@ -379,6 +494,38 @@ class BotController:
         # Resolve prior pending prediction outcomes against incoming completed candle
         self.session.journal.resolve_outcomes(candle)
 
+        if execution_blocked:
+            # The completed candle still advances the causal feature buffer and
+            # settles existing PAPER positions, but produces no new signal,
+            # PAPER order, or journal prediction. This keeps recovery possible
+            # while the watchdog or completed-candle recovery gate is active.
+            blocked_step = self.engine.process_candle(
+                candle, now_ts=current_now, allow_decisions=False
+            )
+            for settled in blocked_step.settled_orders:
+                self.session.record_settled_order(settled)
+                self.session.journal.update_order_execution(
+                    settled.order_id,
+                    order_state=settled.state.value,
+                    exit_price=settled.exit_price,
+                    settlement_pnl=settled.simulated_pnl,
+                    expiry_ts=settled.expiry_ts,
+                    settlement_status=settled.metadata.get("settlement_status"),
+                    settlement_candle_to_ts=settled.metadata.get("settlement_candle_to_ts"),
+                    settlement_observation_ts=settled.metadata.get("settlement_observation_ts"),
+                    settlement_price_source=settled.metadata.get("settlement_price_source"),
+                    settlement_outcome=settled.metadata.get("settlement_outcome"),
+                    timing_deviation_seconds=settled.metadata.get("timing_deviation_seconds"),
+                    unresolved_settlement_detail=settled.metadata.get(
+                        "unresolved_settlement_detail"
+                    ),
+                    payout_assumption=settled.metadata.get("payout_assumption"),
+                    execution_evidence=dict(settled.metadata),
+                )
+            if persist_snapshot:
+                self.persist_snapshot()
+            return None
+
         # 2. Feed completed candle into paper-trading engine
         step_result = self.engine.process_candle(candle, now_ts=current_now)
 
@@ -392,6 +539,20 @@ class BotController:
         if step_result.feature_row_produced and self.session.latest_prediction is not None:
             pred = self.session.latest_prediction
             if pred.candle_timestamp == candle.to_ts:
+                # Preserve the engine's original rejection text in a dedicated
+                # audit field; ``trade_block_reason`` stays the compact operator
+                # classification used by older dashboards and journals.
+                original_rejection_reason: str | None = None
+                if step_result.safety_permitted is False:
+                    original_rejection_reason = step_result.safety_message
+                elif (
+                    step_result.risk_decision is not None
+                    and not step_result.risk_decision.permitted
+                ):
+                    original_rejection_reason = step_result.risk_decision.message
+                elif step_result.risk_halt_reason:
+                    original_rejection_reason = step_result.risk_halt_reason
+
                 # Classify paper trade generation status and reasons
                 if step_result.new_order is not None:
                     trade_status = "eligible_opened"
@@ -417,7 +578,8 @@ class BotController:
                     elif self.risk_manager.is_halted:
                         trade_status = "blocked_risk"
                         block_reason = (
-                            f"Operational risk circuit breaker latched: "
+                            original_rejection_reason
+                            or f"Operational risk circuit breaker latched: "
                             f"{step_result.circuit_state.value}"
                         )
                     else:
@@ -449,13 +611,91 @@ class BotController:
                     trade_block_reason=block_reason,
                     paper_order_id=order_id,
                     risk_state=step_result.circuit_state.value,
+                    original_rejection_reason=original_rejection_reason,
+                    safety_verdict=(
+                        step_result.safety_verdict.value
+                        if step_result.safety_verdict is not None
+                        else None
+                    ),
+                    safety_block_reason=(
+                        step_result.safety_message
+                        if step_result.safety_permitted is False
+                        else None
+                    ),
+                    verification_source=step_result.account_evidence_source.value,
+                    verification_age_seconds=step_result.safety_verification_age_seconds,
+                    risk_halt_reason=step_result.risk_halt_reason,
+                    risk_halt_ts=step_result.risk_halt_ts,
                     horizon_bars=1,
                     calibrated_prob_up=pred.calibrated_prob_up,
                     side_probability=pred.side_probability,
+                    model_bundle_path=(
+                        self.model_bundle.bundle_path or None
+                        if self.model_bundle is not None
+                        else None
+                    ),
+                    model_manifest_sha256=(
+                        self.model_bundle.manifest_sha256 or None
+                        if self.model_bundle is not None
+                        else None
+                    ),
+                    effective_call_threshold=pred.effective_call_threshold,
+                    effective_put_threshold=pred.effective_put_threshold,
+                    threshold_source=pred.threshold_source,
+                    calibration_version=pred.calibration_version,
+                    calibration_abstention_reason=(
+                        pred.abstention_reason
+                        if pred.abstention_reason
+                        and pred.abstention_reason.startswith("DEGENERATE_CALIBRATION")
+                        else None
+                    ),
                 )
 
-        # Periodically persist snapshot to maintain live telemetry
-        self.persist_snapshot()
+            # Bind every newly created simulated order to its originating
+            # journal record with full local lifecycle evidence.
+            if step_result.new_order is not None:
+                order = step_result.new_order
+                self.session.journal.update_order_execution(
+                    order.order_id,
+                    order_state=order.state.value,
+                    entry_price=order.entry_price,
+                    expiry_ts=order.expiry_ts,
+                    decision_ts=order.metadata.get("decision_ts"),
+                    simulated_entry_ts=order.metadata.get("simulated_entry_ts"),
+                    target_candle_to_ts=order.metadata.get("target_candle_to_ts"),
+                    contract_timing_kind=order.metadata.get("contract_timing_kind"),
+                    entry_price_source=order.metadata.get("entry_price_source"),
+                    settlement_status=order.metadata.get("settlement_status"),
+                    payout_assumption=order.metadata.get("payout_assumption"),
+                    broker_quote_claimed=order.metadata.get("broker_quote_claimed"),
+                    execution_evidence=dict(order.metadata),
+                )
+
+            for settled in step_result.settled_orders:
+                self.session.journal.update_order_execution(
+                    settled.order_id,
+                    order_state=settled.state.value,
+                    exit_price=settled.exit_price,
+                    settlement_pnl=settled.simulated_pnl,
+                    expiry_ts=settled.expiry_ts,
+                    settlement_status=settled.metadata.get("settlement_status"),
+                    settlement_candle_to_ts=settled.metadata.get("settlement_candle_to_ts"),
+                    settlement_observation_ts=settled.metadata.get("settlement_observation_ts"),
+                    settlement_price_source=settled.metadata.get("settlement_price_source"),
+                    settlement_outcome=settled.metadata.get("settlement_outcome"),
+                    timing_deviation_seconds=settled.metadata.get("timing_deviation_seconds"),
+                    unresolved_settlement_detail=settled.metadata.get(
+                        "unresolved_settlement_detail"
+                    ),
+                    payout_assumption=settled.metadata.get("payout_assumption"),
+                    execution_evidence=dict(settled.metadata),
+                )
+
+        # Direct replay callers keep candle-driven persistence. The continuous
+        # runtime owns its own heartbeat snapshots so stale controller defaults
+        # cannot overwrite live broker liveness during a forming-only stream.
+        if persist_snapshot:
+            self.persist_snapshot()
         return step_result
 
     def get_status_snapshot(
@@ -465,8 +705,37 @@ class BotController:
         time_remaining_seconds: float | None = None,
         connection_status: str | None = None,
         reconnection_attempts: int = 0,
+        reconnect_attempts_total: int = 0,
+        reconnect_requests_total: int = 0,
+        reconnect_noops_total: int = 0,
+        reconnect_exhaustions_total: int = 0,
+        last_reconnect_result: str = "none",
+        last_reconnect_reason: str | None = None,
+        account_evidence_source: str | None = None,
+        safety_verdict: str | None = None,
+        safety_block_reason: str | None = None,
+        original_rejection_reason: str | None = None,
+        safety_verification_age_seconds: float | None = None,
+        risk_halt_reason: str | None = None,
+        risk_halt_ts: float | None = None,
         last_message_time: str | None = None,
         last_error: str | None = None,
+        authentication_status: str = "UNKNOWN",
+        read_only_market_permission: str = "NOT_GRANTED",
+        practice_wallet_authority: str = "UNKNOWN",
+        local_paper_execution: str = "LOCAL_PAPER_ONLY",
+        genuine_broker_execution: str = "DISABLED",
+        candle_recovery_stage: str = "idle",
+        candle_recovery_attempts: int = 0,
+        candle_recovery_max_attempts: int = 0,
+        candle_recovery_time_remaining_seconds: float | None = None,
+        candle_recovery_backfill_result: str = "none",
+        candle_recovery_last_gap: dict[str, Any] | None = None,
+        candle_recovery_duplicates_removed: int = 0,
+        candle_recovery_out_of_order_reordered: bool = False,
+        candle_rejection_diagnostics: tuple[dict[str, Any], ...] = (),
+        paper_decision_permission: str | None = None,
+        paper_decision_block_reason: str | None = None,
     ) -> BotStatusSnapshot:
         """Compile a comprehensive operational snapshot of the bot."""
         latest_pred = self.session.latest_prediction
@@ -495,6 +764,11 @@ class BotController:
             if connection_status is not None
             else ("connected" if self._state == BotState.RUNNING else "idle")
         )
+
+        journal_summary = self.session.journal.build_summary()
+        direction_counts = journal_summary.direction_counts
+        paper_metrics = journal_summary.paper_trade_metrics
+        feature_buffer = getattr(self.engine, "feature_buffer", None)
 
         return self.monitor.build_snapshot(
             state=self._state.value,
@@ -540,6 +814,43 @@ class BotController:
             duplicate_candles_count=self.observation_adapter.duplicate_count,
             invalid_candles_count=self.observation_adapter.invalid_count,
             reconnection_attempts=reconnection_attempts,
+            reconnect_attempts_total=reconnect_attempts_total,
+            reconnect_requests_total=reconnect_requests_total,
+            reconnect_noops_total=reconnect_noops_total,
+            reconnect_exhaustions_total=reconnect_exhaustions_total,
+            last_reconnect_result=last_reconnect_result,
+            last_reconnect_reason=last_reconnect_reason,
+            account_evidence_source=(
+                account_evidence_source
+                if account_evidence_source is not None
+                else self.engine.account_evidence_source.value
+            ),
+            safety_verdict=(
+                safety_verdict
+                if safety_verdict is not None
+                else getattr(self.engine.last_safety_verdict, "value", None)
+            ),
+            safety_block_reason=(
+                safety_block_reason
+                if safety_block_reason is not None
+                else self.engine.last_safety_message
+            ),
+            original_rejection_reason=(
+                original_rejection_reason
+                if original_rejection_reason is not None
+                else self.engine.last_safety_message
+                if self.engine.last_safety_permitted is False
+                else None
+            ),
+            safety_verification_age_seconds=(
+                safety_verification_age_seconds
+                if safety_verification_age_seconds is not None
+                else self.engine.last_safety_verification_age_seconds
+            ),
+            risk_halt_reason=(
+                risk_halt_reason if risk_halt_reason is not None else self.risk_manager.halt_reason
+            ),
+            risk_halt_ts=(risk_halt_ts if risk_halt_ts is not None else self.risk_manager.halt_ts),
             prediction_count=self.session.prediction_count,
             buffered_prediction_count=self.session.buffered_prediction_count,
             paper_trades_count=self.engine.portfolio.total_trades,
@@ -550,18 +861,78 @@ class BotController:
             journal_records_count=self.session.journal.total_records,
             unresolved_predictions_count=self.session.journal.pending_count,
             directional_accuracy_pct=(
-                self.session.journal.build_summary().accuracy_metrics["accuracy_pct"]
-                if self.session.journal.total_records > 0
+                journal_summary.accuracy_metrics["accuracy_pct"]
+                if journal_summary.total_predictions > 0
                 else None
+            ),
+            session_id=self.session.session_id,
+            feature_buffer_status=(
+                getattr(getattr(feature_buffer, "status", None), "value", "unknown")
+            ),
+            feature_buffer_size=int(getattr(feature_buffer, "current_size", 0)),
+            call_signals_count=int(direction_counts.get("UP", 0)),
+            put_signals_count=int(direction_counts.get("DOWN", 0)),
+            skip_signals_count=int(direction_counts.get("HOLD", 0)),
+            risk_rejections_count=int(paper_metrics.get("blocked_by_risk", 0)),
+            authentication_status=authentication_status,
+            read_only_market_permission=read_only_market_permission,
+            practice_wallet_authority=practice_wallet_authority,
+            local_paper_execution=local_paper_execution,
+            genuine_broker_execution=genuine_broker_execution,
+            candle_recovery_stage=candle_recovery_stage,
+            candle_recovery_attempts=candle_recovery_attempts,
+            candle_recovery_max_attempts=candle_recovery_max_attempts,
+            candle_recovery_time_remaining_seconds=candle_recovery_time_remaining_seconds,
+            candle_recovery_backfill_result=candle_recovery_backfill_result,
+            candle_recovery_last_gap=candle_recovery_last_gap,
+            candle_recovery_duplicates_removed=candle_recovery_duplicates_removed,
+            candle_recovery_out_of_order_reordered=candle_recovery_out_of_order_reordered,
+            candle_rejection_diagnostics=candle_rejection_diagnostics,
+            paper_decision_permission=(
+                paper_decision_permission
+                if paper_decision_permission is not None
+                else ("BLOCKED" if self._paper_decision_block_reason else "ALLOWED")
+            ),
+            paper_decision_block_reason=(
+                paper_decision_block_reason
+                if paper_decision_block_reason is not None
+                else self._paper_decision_block_reason
+            ),
+            outstanding_open_exposure=max(
+                self.engine.state_machine.total_open_exposure,
+                self.engine.portfolio.reserved_open_stake,
+            ),
+            reserved_open_stake=self.engine.portfolio.reserved_open_stake,
+            gross_realized_loss=self.risk_manager.gross_realized_loss,
+            remaining_daily_loss_budget=self.risk_manager.remaining_daily_loss_budget,
+            potential_total_gross_loss=(
+                self.risk_manager.gross_realized_loss
+                + max(
+                    self.engine.state_machine.total_open_exposure,
+                    self.engine.portfolio.reserved_open_stake,
+                )
             ),
         )
 
-    def persist_snapshot(self, path: Path | str | None = None) -> Path:
-        """Write current operational snapshot to disk."""
-        target = Path(path) if path is not None else DEFAULT_BOT_SNAPSHOT_PATH
-        target.parent.mkdir(parents=True, exist_ok=True)
-        snapshot = self.get_status_snapshot()
-        target.write_text(json.dumps(snapshot.to_dict(), indent=2), encoding="utf-8")
+    def persist_snapshot(
+        self,
+        path: Path | str | None = None,
+        **snapshot_overrides: Any,
+    ) -> Path:
+        """Write the current operational snapshot, atomically and session-owned."""
+        explicit_path = path is not None
+        target = Path(path) if path is not None else self.latest_snapshot_path
+        snapshot = self.get_status_snapshot(**snapshot_overrides)
+        payload = snapshot.to_dict()
+        if explicit_path:
+            atomic_write_json(target, payload)
+        else:
+            write_latest_snapshot(
+                self.config.sessions_dir,
+                payload,
+                session_id=self.session.session_id,
+                started_at_ts=self.session.started_at_ts,
+            )
         return target
 
     @classmethod

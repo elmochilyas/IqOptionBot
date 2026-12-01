@@ -265,11 +265,16 @@ class CollectionCenterPanel:
         ttk.Label(cfg_frame, text="Timeframe:").grid(row=2, column=0, sticky="w", pady=4)
         self.combo_timeframe = ttk.Combobox(
             cfg_frame,
-            values=["60 (M1 - 1 Minute)", "300 (M5 - 5 Minutes)", "900 (M15 - 15 Minutes)"],
+            values=[
+                "5 (S5 - 5 Seconds)",
+                "60 (M1 - 1 Minute)",
+                "300 (M5 - 5 Minutes)",
+                "900 (M15 - 15 Minutes)",
+            ],
             state="readonly",
             width=36,
         )
-        self.combo_timeframe.current(0)
+        self.combo_timeframe.current(1)
         self.combo_timeframe.grid(row=2, column=1, sticky="ew", pady=4, padx=4)
 
         # 4. UTC Date Range Pickers & Local Casablanca Displays
@@ -328,30 +333,41 @@ class CollectionCenterPanel:
         self.btn_refresh_jobs.pack(side="left", padx=(4, 0))
 
         # 7. Multi-Asset Backfill Selection
-        ttk.Label(cfg_frame, text="Multi-Asset Batch:").grid(row=9, column=0, sticky="w", pady=4)
-        ma_frame = ttk.Frame(cfg_frame)
-        ma_frame.grid(row=9, column=1, sticky="ew", pady=4, padx=4)
+        ttk.Label(cfg_frame, text="Multi-Asset Batch:").grid(row=9, column=0, sticky="nw", pady=4)
+        ma_container = ttk.Frame(cfg_frame)
+        ma_container.grid(row=9, column=1, sticky="ew", pady=4, padx=4)
+        ma_frame = ttk.Frame(ma_container)
+        ma_frame.pack(fill="x")
         self.multi_asset_vars: dict[str, tk.BooleanVar] = {}
-        for sym in ("EURUSD_OP", "GBPUSD_OP", "USDJPY_OP", "EURGBP_OP"):
-            var = tk.BooleanVar(value=True)
+        for sym in ("EURUSD", "EURUSD_OP", "GBPUSD_OP", "USDJPY_OP", "EURGBP_OP"):
+            var = tk.BooleanVar(value=(sym != "EURUSD"))
             self.multi_asset_vars[sym] = var
             ttk.Checkbutton(ma_frame, text=sym, variable=var).pack(side="left", padx=(0, 6))
+        ma_presets = ttk.Frame(ma_container)
+        ma_presets.pack(fill="x", pady=(4, 0))
         self.btn_pilot_preset = ttk.Button(
-            ma_frame,
+            ma_presets,
             text="Pilot (Oct 15 2h)",
             command=self._apply_pilot_preset,
             width=16,
         )
-        self.btn_pilot_preset.pack(side="left", padx=(4, 4))
+        self.btn_pilot_preset.pack(side="left", padx=(0, 4))
         self.btn_full_r1_preset = ttk.Button(
-            ma_frame,
+            ma_presets,
             text="Full R1 (Oct15-Nov30)",
             command=self._apply_full_r1_preset,
             width=20,
         )
         self.btn_full_r1_preset.pack(side="left", padx=(0, 4))
+        self.btn_5s_pilot_preset = ttk.Button(
+            ma_presets,
+            text="5s Pilot (Nov30 2h)",
+            command=self._apply_5s_pilot_preset,
+            width=18,
+        )
+        self.btn_5s_pilot_preset.pack(side="left")
         self.btn_multi_asset_backfill = ttk.Button(
-            ma_frame,
+            ma_presets,
             text="Run Multi-Asset Backfill",
             command=self._start_multi_asset_backfill,
             width=22,
@@ -384,43 +400,70 @@ class CollectionCenterPanel:
         )
         self.btn_bounded_probes.pack(side="left")
 
-        # 9. Milestone 5A High-Resolution Diagnostics
+        # 9. Milestone 5A/5B High-Resolution Diagnostics & Live Recording
         ttk.Label(cfg_frame, text="High-Res Diagnostics:").grid(
-            row=11, column=0, sticky="w", pady=4
+            row=11, column=0, sticky="nw", pady=4
         )
         hr_frame = ttk.Frame(cfg_frame)
         hr_frame.grid(row=11, column=1, sticky="ew", pady=4, padx=4)
+        hr_row1 = ttk.Frame(hr_frame)
+        hr_row1.pack(fill="x")
         self.combo_hr_asset = ttk.Combobox(
-            hr_frame,
+            hr_row1,
             values=["EURUSD (1)", "EURUSD_OP (1861)", "Both (1 & 1861)"],
             state="readonly",
             width=18,
         )
         self.combo_hr_asset.current(2)
         self.combo_hr_asset.pack(side="left", padx=(0, 6))
+        self.combo_hr_duration = ttk.Combobox(
+            hr_row1,
+            values=["5m", "30m", "60m", "240m"],
+            state="readonly",
+            width=7,
+        )
+        self.combo_hr_duration.current(0)
+        self.combo_hr_duration.pack(side="left", padx=(0, 6))
         self.btn_hr_probe = ttk.Button(
-            hr_frame,
+            hr_row1,
             text="Probe Historical Resolutions",
             command=self._probe_high_res_resolutions,
             width=24,
         )
         self.btn_hr_probe.pack(side="left", padx=(0, 4))
+        self.btn_hr_5s_depth = ttk.Button(
+            hr_row1,
+            text="5s Depth Probes",
+            command=self._probe_5s_depth,
+            width=16,
+        )
+        self.btn_hr_5s_depth.pack(side="left")
+
+        hr_row2 = ttk.Frame(hr_frame)
+        hr_row2.pack(fill="x", pady=(4, 0))
         self.btn_hr_live = ttk.Button(
-            hr_frame,
+            hr_row2,
             text="Observe Live Candle Updates",
             command=self._observe_live_candle_updates,
             width=24,
         )
         self.btn_hr_live.pack(side="left", padx=(0, 4))
+        self.btn_hr_cross_res = ttk.Button(
+            hr_row2,
+            text="Verify 5s vs M1",
+            command=self._verify_cross_resolution,
+            width=15,
+        )
+        self.btn_hr_cross_res.pack(side="left", padx=(0, 4))
         self.btn_hr_view = ttk.Button(
-            hr_frame,
+            hr_row2,
             text="View Diagnostic Evidence",
             command=self._view_high_res_evidence,
             width=22,
         )
         self.btn_hr_view.pack(side="left", padx=(0, 4))
         self.btn_hr_export = ttk.Button(
-            hr_frame,
+            hr_row2,
             text="Export Evidence",
             command=self._export_high_res_evidence,
             width=15,
@@ -1228,7 +1271,7 @@ class CollectionCenterPanel:
         self.entry_start_utc.insert(0, PILOT_START_UTC)
         self.entry_end_utc.delete(0, "end")
         self.entry_end_utc.insert(0, PILOT_END_UTC)
-        self.combo_timeframe.current(0)
+        self.combo_timeframe.current(1)
         for sym, var in self.multi_asset_vars.items():
             var.set(sym in OPTIONS_PRODUCT_RESEARCH_SYMBOLS)
         self._update_casablanca_labels()
@@ -1245,11 +1288,27 @@ class CollectionCenterPanel:
         self.entry_start_utc.insert(0, FULL_CAMPAIGN_START_UTC)
         self.entry_end_utc.delete(0, "end")
         self.entry_end_utc.insert(0, FULL_CAMPAIGN_END_UTC)
-        self.combo_timeframe.current(0)
+        self.combo_timeframe.current(1)
         for sym, var in self.multi_asset_vars.items():
             var.set(sym in OPTIONS_PRODUCT_RESEARCH_SYMBOLS)
         self._update_casablanca_labels()
         self._log("Applied Full R1 preset (2026-10-15T12:01Z to 2026-11-30T16:48Z, M1, *_OP).")
+
+    def _apply_5s_pilot_preset(self) -> None:
+        from iqoption_research.market_data.high_res_diagnostics import (
+            FIVE_SEC_PILOT_END_UTC,
+            FIVE_SEC_PILOT_START_UTC,
+        )
+
+        self.entry_start_utc.delete(0, "end")
+        self.entry_start_utc.insert(0, FIVE_SEC_PILOT_START_UTC)
+        self.entry_end_utc.delete(0, "end")
+        self.entry_end_utc.insert(0, FIVE_SEC_PILOT_END_UTC)
+        self.combo_timeframe.current(0)
+        for sym, var in self.multi_asset_vars.items():
+            var.set(sym in {"EURUSD", "EURUSD_OP"})
+        self._update_casablanca_labels()
+        self._log("Applied 5s Pilot preset (2026-11-30T14:00Z to 16:00Z, S5, EURUSD + EURUSD_OP).")
 
     def _start_multi_asset_backfill(self) -> None:
         if self._active_operation is not None:
@@ -1287,6 +1346,12 @@ class CollectionCenterPanel:
         end_iso = self.entry_end_utc.get().strip()
         tf_str = self.combo_timeframe.get().split()[0] if self.combo_timeframe.get() else "60"
         tf_sec = int(tf_str)
+        if tf_sec == 5 and not set(verified).issubset({"EURUSD", "EURUSD_OP"}):
+            messagebox.showerror(
+                "Scoped 5s Collection Policy",
+                "5-second historical collection is strictly scoped to EURUSD (1) and EURUSD_OP (1861).",
+            )
+            return
 
         if not messagebox.askyesno(
             "Confirm Multi-Asset Backfill",
@@ -1316,6 +1381,7 @@ class CollectionCenterPanel:
                     saved_credentials=True,
                     account_id=selected_account_id,
                     allow_options_product_research=any(s.endswith("_OP") for s in verified),
+                    allow_5s_research=(tf_sec == 5),
                 )
                 try:
                     ma = MultiAssetBackfillCoordinator(self.coordinator)
@@ -1717,8 +1783,122 @@ class CollectionCenterPanel:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _selected_live_duration_seconds(self) -> int:
+        raw = self.combo_hr_duration.get() if hasattr(self, "combo_hr_duration") else "5m"
+        mapping = {"5m": 300, "30m": 1800, "60m": 3600, "240m": 14400}
+        return mapping.get(raw.strip(), 300)
+
+    def _probe_5s_depth(self) -> None:
+        """Operator-initiated bounded 5s historical depth probes (Oct 15, Nov 16, Nov 30)."""
+        selected_account_label = self.combo_account.get()
+        selected_account_id = self._accounts_map.get(selected_account_label)
+        if not selected_account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Select an authorized vault account before running 5s depth probes.",
+            )
+            return
+        aids = self._selected_hr_active_ids()
+        if not messagebox.askyesno(
+            "Confirm 5s Depth Probes",
+            f"Run bounded (<=20 bars) 5s depth probes for active_ids={aids} at Oct 15, Nov 16, and Nov 30?\n"
+            "Strictly read-only; no bulk collection or orders.",
+        ):
+            return
+        self._cancel_requested = False
+        self._set_controls_state("collection")
+        self._log(f"Starting 5s historical depth probes for active_ids={aids}...")
+
+        def _worker() -> None:
+            import asyncio
+
+            from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+            from iqoption_research.market_data.high_res_diagnostics import (
+                run_5s_depth_probes,
+                save_high_res_evidence,
+            )
+
+            async def _run() -> tuple[dict[str, Any], Path]:
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True, account_id=selected_account_id
+                )
+                try:
+                    res = await run_5s_depth_probes(
+                        client,
+                        active_ids=aids,
+                        cancel_check=lambda: self._cancel_requested,
+                    )
+                    out = save_high_res_evidence(
+                        self.coordinator.repo_root, res, prefix="depth_5s_probe"
+                    )
+                    return res, out
+                finally:
+                    await cleanup()
+
+            try:
+                res, out_path = asyncio.run(_run())
+
+                def _done() -> None:
+                    self._set_controls_state("idle")
+                    self._log(f"5s depth probe status={res['status']} -> {out_path}")
+                    for r in res.get("results", []):
+                        self._log(
+                            f"  {r['symbol']} ({r['requested_active_id']}) [{r.get('window', '')}]: "
+                            f"{r['broker_status']} | count={r['returned_count']}"
+                        )
+
+                self._dispatch_to_ui(_done)
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+
+                def _err() -> None:
+                    self._set_controls_state("idle")
+                    self._log(f"5s depth probes failed: {err}")
+                    messagebox.showerror("5s Depth Probe Error", err)
+
+                self._dispatch_to_ui(_err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _verify_cross_resolution(self) -> None:
+        """Compare latest verified 5s snapshot against latest verified M1 snapshot for selected symbol."""
+        aids = self._selected_hr_active_ids()
+        symbol = "EURUSD" if aids[0] == 1 else "EURUSD_OP"
+        from iqoption_research.market_data.cross_resolution import (
+            verify_5s_snapshot_against_m1_snapshot,
+        )
+        from iqoption_research.market_data.high_res_diagnostics import save_high_res_evidence
+        from iqoption_research.research.dataset_manager import ResearchDatasetManager
+
+        mgr = ResearchDatasetManager(self.coordinator.repo_root)
+        snaps = [s for s in mgr.list_snapshots() if s.manifest.symbol == symbol]
+        s5_snaps = [s for s in snaps if s.manifest.candle_size_seconds == 5]
+        m1_snaps = [s for s in snaps if s.manifest.candle_size_seconds == 60]
+        if not s5_snaps or not m1_snaps:
+            messagebox.showwarning(
+                "Snapshots Missing",
+                f"Need both a verified 5s snapshot and a verified M1 snapshot for {symbol}.",
+            )
+            return
+        s5_id = s5_snaps[-1].manifest.snapshot_id
+        m1_id = m1_snaps[-1].manifest.snapshot_id
+        try:
+            res = verify_5s_snapshot_against_m1_snapshot(self.coordinator.repo_root, s5_id, m1_id)
+            out_path = save_high_res_evidence(
+                self.coordinator.repo_root, res, prefix="cross_resolution"
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"Cross-resolution check failed: {exc}")
+            messagebox.showerror("Cross-Resolution Error", str(exc))
+            return
+        self._log(
+            f"Cross-resolution {symbol} ({s5_id} vs {m1_id}): status={res['status']} | "
+            f"matched={res['matched_minute_buckets']} | exact={res['exact_ohlc_matches']} | "
+            f"max_diff={res['max_ohlc_diff']} -> {out_path}"
+        )
+
     def _observe_live_candle_updates(self) -> None:
-        """Operator-initiated 5-minute passive live candle-generated observation."""
+        """Operator-initiated bounded passive live candle-generated observation."""
         selected_account_label = self.combo_account.get()
         selected_account_id = self._accounts_map.get(selected_account_label)
         if not selected_account_id:
@@ -1728,23 +1908,26 @@ class CollectionCenterPanel:
             )
             return
         aid = self._selected_hr_active_ids()[0]
+        dur_sec = self._selected_live_duration_seconds()
+        dur_min = dur_sec // 60
         if not messagebox.askyesno(
-            "Confirm 5-Minute Live Observation",
-            f"Passively observe live M1 candle-generated updates for active_id={aid} for 300s?\n"
-            "Click Stop / Pause anytime to end early. Zero orders, zero trading.",
+            "Confirm Live Observation",
+            f"Passively observe live candle-generated updates for active_id={aid} for {dur_min}m ({dur_sec}s)?\n"
+            "Persists every update to data/live_observations/. Click Stop / Pause anytime to end early.",
         ):
             return
 
         self._cancel_requested = False
         self._set_controls_state("collection")
-        self._log(f"Starting 300s passive live candle-generated observation (active_id={aid})...")
+        self._log(
+            f"Starting {dur_sec}s passive live candle-generated observation (active_id={aid})..."
+        )
 
         def _worker() -> None:
             import asyncio
 
             from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
             from iqoption_research.market_data.high_res_diagnostics import (
-                DEFAULT_LIVE_OBSERVATION_SECONDS,
                 observe_live_candle_updates,
                 save_high_res_evidence,
             )
@@ -1758,7 +1941,8 @@ class CollectionCenterPanel:
                         client,
                         active_id=aid,
                         size=60,
-                        duration_seconds=DEFAULT_LIVE_OBSERVATION_SECONDS,
+                        duration_seconds=dur_sec,
+                        root=self.coordinator.repo_root,
                         progress_cb=lambda el, tot, msg: self._dispatch_to_ui(
                             lambda _el=el, _tot=tot, _m=msg: self.lbl_status_badge.config(
                                 text=f"LIVE OBS {_el}/{_tot}s"
@@ -1782,7 +1966,8 @@ class CollectionCenterPanel:
                         f"Live observation {res['status']}: updates={res['total_updates']} | "
                         f"partial={res['partial_updates_count']} | completed={res['completed_updates_count']} | "
                         f"price_changes={res['price_change_updates_count']} | "
-                        f"genuine_bid_ask={res['genuine_bid_ask_updates_count']} -> {out_path}"
+                        f"genuine_bid_ask={res['genuine_bid_ask_updates_count']} | "
+                        f"chunks={len(res.get('chunk_files', []))} -> {out_path}"
                     )
 
                 self._dispatch_to_ui(_done)

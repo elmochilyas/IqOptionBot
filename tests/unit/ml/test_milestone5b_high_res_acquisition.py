@@ -1,0 +1,351 @@
+"""Milestone 5B: High-Resolution Data Acquisition unit tests (offline deterministic fixtures)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tkinter import ttk
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pyarrow.parquet as pq
+import pytest
+
+from iqoption_research.connectors.iqoption.exceptions import TradingNotAllowedError
+from iqoption_research.connectors.iqoption.protocol import (
+    HIGH_RES_5S_ACTIVE_IDS,
+    HIGH_RES_5S_TIMEFRAMES,
+    SPOT_ALLOWED_TIMEFRAMES,
+    build_get_candles_frame,
+    validate_spot_market_data_frame,
+)
+from iqoption_research.desktop.collection_center_panel import CollectionCenterPanel
+from iqoption_research.market_data.cross_resolution import (
+    verify_5s_snapshot_against_m1_snapshot,
+    verify_5s_to_m1_consistency,
+)
+from iqoption_research.market_data.high_res_diagnostics import (
+    ALLOWED_LIVE_DURATIONS_MIN,
+    FIVE_SEC_DEPTH_PROBE_TIMESTAMPS,
+    FIVE_SEC_PILOT_END_UTC,
+    FIVE_SEC_PILOT_START_UTC,
+    MAX_LIVE_OBSERVATION_SECONDS,
+    observe_live_candle_updates,
+    run_5s_depth_probes,
+)
+from iqoption_research.market_data.parquet_storage import write_candles_parquet
+from iqoption_research.models.market import Candle, CandleSize
+from iqoption_research.research.dataset_manager import ResearchDatasetManager
+
+
+class _FakeWs:
+    def __init__(self, payloads: list[Any] | None = None) -> None:
+        self.is_authenticated = True
+        self.connection_state = "AUTHENTICATED"
+        self.server_time_ns: int | None = None
+        self.sent_frames: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        for item in payloads or []:
+            self._queue.put_nowait(item)
+
+    async def send_and_wait(self, name: str, msg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.sent_frames.append((name, msg, kwargs))
+        body = msg.get("body", {})
+        aid = int(body.get("active_id", 1))
+        size = int(body.get("size", 5))
+        to_ts = int(body.get("to", 1764511200))
+        count = int(body.get("count", 20))
+        candles = []
+        for idx in range(count):
+            f_ts = to_ts - (count - idx) * size
+            base = 1.1000 if aid == 1 else 1.1005
+            candles.append({
+                "from": f_ts,
+                "to": f_ts + size,
+                "open": base,
+                "max": base + 0.0002,
+                "min": base - 0.0001,
+                "close": base + 0.0001,
+                "volume": 10 + idx,
+            })
+        return {"name": "candles", "msg": {"candles": candles}}
+
+    async def send(self, name: str, msg: dict[str, Any], **kwargs: Any) -> None:
+        self.sent_frames.append((name, msg, kwargs))
+
+    def subscribe_candles(self, active_id: int, size: int) -> asyncio.Queue[Any]:
+        return self._queue
+
+    def unsubscribe_candles(self, active_id: int, size: int) -> None:
+        return None
+
+
+class _FakeClient:
+    def __init__(self, payloads: list[Any] | None = None) -> None:
+        self._ws = _FakeWs(payloads)
+
+    def assert_read_only(self) -> None:
+        return None
+
+    def stream_candle_telemetry(self) -> dict[str, Any]:
+        return {"dropped_frames": 0, "parse_errors": 0}
+
+
+def test_scoped_5s_policy_preserves_m1_and_blocks_other_assets() -> None:
+    assert SPOT_ALLOWED_TIMEFRAMES == (60, 300, 900)
+    assert HIGH_RES_5S_ACTIVE_IDS == (1, 1861)
+    assert HIGH_RES_5S_TIMEFRAMES == (5, 60)
+
+    def _frame(aid: int, size: int) -> dict[str, Any]:
+        return {
+            "name": "sendMessage",
+            "request_id": "req-1",
+            "msg": build_get_candles_frame(aid, size, 1764511200, 20),
+        }
+
+    # Default Spot policy rejects 5s
+    with pytest.raises(TradingNotAllowedError):
+        validate_spot_market_data_frame(_frame(1, 5), authenticated=True)
+
+    # Scoped 5s policy permits EURUSD (1) and EURUSD_OP (1861) only
+    validate_spot_market_data_frame(
+        _frame(1, 5),
+        authenticated=True,
+        allowed_active_ids=HIGH_RES_5S_ACTIVE_IDS,
+        allowed_timeframes=HIGH_RES_5S_TIMEFRAMES,
+    )
+    validate_spot_market_data_frame(
+        _frame(1861, 5),
+        authenticated=True,
+        allowed_active_ids=HIGH_RES_5S_ACTIVE_IDS,
+        allowed_timeframes=HIGH_RES_5S_TIMEFRAMES,
+    )
+    with pytest.raises(TradingNotAllowedError):
+        validate_spot_market_data_frame(
+            _frame(1867, 5),
+            authenticated=True,
+            allowed_active_ids=HIGH_RES_5S_ACTIVE_IDS,
+            allowed_timeframes=HIGH_RES_5S_TIMEFRAMES,
+        )
+
+
+def test_5s_depth_probes_cover_oct15_nov16_nov30() -> None:
+    client = _FakeClient()
+    res = asyncio.run(run_5s_depth_probes(client))
+    assert res["probe_type"] == "5s_depth_probe"
+    assert res["status"] == "PROBES_COMPLETED"
+    assert res["count_limit_per_request"] == 20
+    assert len(res["results"]) == len(FIVE_SEC_DEPTH_PROBE_TIMESTAMPS) * 2
+    assert {r["window"] for r in res["results"]} == {"oct_15", "nov_16", "nov_30"}
+    assert {r["requested_active_id"] for r in res["results"]} == {1, 1861}
+    assert all(r["requested_timeframe_seconds"] == 5 for r in res["results"])
+
+
+def test_5s_to_m1_cross_resolution_consistency_and_mismatch(tmp_path: Path) -> None:
+    base_ts = 1764511200  # 2025-11-30T14:00:00Z (divisible by 60)
+    s5: list[Candle] = []
+    m1: list[Candle] = []
+    for m in range(3):
+        m_ts = base_ts + m * 60
+        for k in range(12):
+            ts = m_ts + k * 5
+            op = 1.1000 + m * 0.001 + k * 0.0001
+            cl = op + 0.00005
+            s5.append(
+                Candle(
+                    active_id=1,
+                    symbol="EURUSD",
+                    size=CandleSize.SEC_5,
+                    from_ts=ts,
+                    to_ts=ts + 5,
+                    at_ts=ts * 1_000_000_000,
+                    open=op,
+                    high=cl + 0.0001,
+                    low=op - 0.0001,
+                    close=cl,
+                    volume=2.0,
+                    bid=op,
+                    ask=op,
+                )
+            )
+        m1.append(
+            Candle(
+                active_id=1,
+                symbol="EURUSD",
+                size=CandleSize.MIN_1,
+                from_ts=m_ts,
+                to_ts=m_ts + 60,
+                at_ts=m_ts * 1_000_000_000,
+                open=1.1000 + m * 0.001,
+                high=1.1000 + m * 0.001 + 11 * 0.0001 + 0.00015,
+                low=1.1000 + m * 0.001 - 0.0001,
+                close=1.1000 + m * 0.001 + 11 * 0.0001 + 0.00005,
+                volume=24.0,
+                bid=1.1000 + m * 0.001,
+                ask=1.1000 + m * 0.001,
+            )
+        )
+
+    ok = verify_5s_to_m1_consistency(s5, m1, symbol="EURUSD")
+    assert ok["status"] == "CONSISTENT"
+    assert ok["matched_minute_buckets"] == 3
+    assert ok["exact_ohlc_matches"] == 3
+    assert ok["exact_volume_matches"] == 3
+    assert ok["max_ohlc_diff"] < 1e-12
+
+    # Drop one 5s candle from the last minute -> incomplete group detected
+    incomplete = verify_5s_to_m1_consistency(s5[:-1], m1, symbol="EURUSD")
+    assert incomplete["incomplete_s5_groups"] == 1
+    assert incomplete["missing_component_candles_count"] == 1
+    assert incomplete["matched_minute_buckets"] == 2
+
+    # Snapshot mismatch check refuses to compare EURUSD vs EURUSD_OP
+    from iqoption_research.market_data.catalog import DatasetCatalog
+
+    m1_op = [
+        Candle(
+            active_id=1861,
+            symbol="EURUSD_OP",
+            size=c.size,
+            from_ts=c.from_ts,
+            to_ts=c.to_ts,
+            at_ts=c.at_ts,
+            open=c.open,
+            high=c.high,
+            low=c.low,
+            close=c.close,
+            volume=c.volume,
+            bid=c.bid,
+            ask=c.ask,
+        )
+        for c in m1
+    ]
+    cat_dir = tmp_path / "data" / "datasets"
+    cat = DatasetCatalog(cat_dir / "catalog.db")
+    res1 = write_candles_parquet(s5, cat_dir, catalog=cat, source="iqoption_broker_collection")
+    res2 = write_candles_parquet(m1_op, cat_dir, catalog=cat, source="iqoption_broker_collection")
+    mgr = ResearchDatasetManager(tmp_path)
+    discovered = {s.source_id: s for s in mgr.discover_sources() if s.is_eligible}
+    assert res1.dataset_id in discovered
+    assert res2.dataset_id in discovered
+    s5_snap = mgr.prepare_dataset([discovered[res1.dataset_id]])
+    m1_snap = mgr.prepare_dataset([discovered[res2.dataset_id]])
+    assert s5_snap.manifest.snapshot_id.startswith("rds_eurusd_s5_")
+    assert m1_snap.manifest.snapshot_id.startswith("rds_eurusd_op_m1_")
+    with pytest.raises(ValueError, match="identical instrument symbol"):
+        verify_5s_snapshot_against_m1_snapshot(
+            tmp_path, s5_snap.manifest.snapshot_id, m1_snap.manifest.snapshot_id
+        )
+
+
+def test_live_observation_persists_all_records_and_preserves_bid_ask_presence(
+    tmp_path: Path,
+) -> None:
+    assert ALLOWED_LIVE_DURATIONS_MIN == (5, 30, 60, 240)
+    assert MAX_LIVE_OBSERVATION_SECONDS == 14400
+
+    # 120 updates (>50 old cap): first 60 have no bid/ask, next 60 have genuine bid/ask
+    payloads = []
+    for idx in range(120):
+        item: dict[str, Any] = {
+            "active_id": 1,
+            "size": 60,
+            "from": 1764511200 + (idx // 20) * 60,
+            "to": 1764511200 + (idx // 20) * 60 + 60,
+            "at": (1764511200 + idx) * 1_000_000_000,
+            "open": 1.1000,
+            "max": 1.1005,
+            "min": 1.0995,
+            "close": 1.1000 + idx * 0.00001,
+            "volume": 100 + idx,
+        }
+        if idx >= 60:
+            item["bid"] = 1.0999
+            item["ask"] = 1.1001
+        payloads.append(item)
+
+    client = _FakeClient(payloads)
+    seen = 0
+
+    def _cancel_after_all() -> bool:
+        return client._ws._queue.empty() and seen >= 120
+
+    def _prog(_el: int, _tot: int, msg: str) -> None:
+        nonlocal seen
+        if "120 updates" in msg:
+            seen = 120
+
+    res = asyncio.run(
+        observe_live_candle_updates(
+            client,
+            active_id=1,
+            size=60,
+            duration_seconds=300,
+            root=tmp_path,
+            session_id="test_live_sess",
+            chunk_size=50,
+            progress_cb=_prog,
+            cancel_check=_cancel_after_all,
+        )
+    )
+    assert res["status"] == "CANCELLED"
+    assert res["total_updates"] == 120
+    assert res["has_original_bid_count"] == 60
+    assert res["has_original_ask_count"] == 60
+    assert res["genuine_bid_ask_updates_count"] == 60
+    assert len(res["chunk_files"]) == 3  # 50 + 50 + 20
+
+    sess_dir = tmp_path / "data" / "live_observations" / "test_live_sess"
+    ckpt = json.loads((sess_dir / "checkpoint.json").read_text(encoding="utf-8"))
+    assert ckpt["total_updates"] == 120
+    assert ckpt["status"] == "CANCELLED"
+
+    rows: list[dict[str, Any]] = []
+    for fname in ckpt["chunk_files"]:
+        rows.extend(pq.read_table(sess_dir / fname).to_pylist())
+    assert len(rows) == 120
+    assert rows[0]["has_original_bid"] is False
+    assert rows[0]["bid"] is None
+    assert rows[60]["has_original_bid"] is True
+    assert rows[60]["bid"] == pytest.approx(1.0999)
+    assert rows[60]["ask"] == pytest.approx(1.1001)
+
+
+def test_desktop_collection_center_5s_preset_and_duration_controls(tmp_path: Path) -> None:
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk unavailable: {exc}")
+    root.withdraw()
+    nb = ttk.Notebook(root)
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        dash = SimpleNamespace(root=tmp_path, executor=executor, window=root)
+        panel = CollectionCenterPanel(dash, nb)
+        panel._apply_5s_pilot_preset()
+
+        assert panel.entry_start_utc.get().strip() == FIVE_SEC_PILOT_START_UTC
+        assert panel.entry_end_utc.get().strip() == FIVE_SEC_PILOT_END_UTC
+        assert panel.combo_timeframe.get().startswith("5 ")
+        assert sorted(panel.get_selected_multi_assets()) == ["EURUSD", "EURUSD_OP"]
+
+        for label, expected in (("5m", 300), ("30m", 1800), ("60m", 3600), ("240m", 14400)):
+            panel.combo_hr_duration.set(label)
+            assert panel._selected_live_duration_seconds() == expected
+
+        # Scoped 5s policy blocks GBPUSD_OP in desktop callback
+        panel.multi_asset_vars["GBPUSD_OP"].set(True)
+        with patch(
+            "iqoption_research.desktop.collection_center_panel.messagebox.showerror"
+        ) as err_box:
+            panel._start_multi_asset_backfill()
+            err_box.assert_called_once()
+    finally:
+        executor.shutdown(wait=False)
+        with contextlib.suppress(tk.TclError):
+            nb.destroy()

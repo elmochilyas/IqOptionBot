@@ -494,6 +494,8 @@ DIAGNOSTIC_PROBE_MAX_COUNT: Final[int] = 20
 HIGH_RES_DIAGNOSTIC_ACTIVE_IDS: Final[tuple[int, ...]] = (1, 1861)
 HIGH_RES_DIAGNOSTIC_TIMEFRAMES: Final[tuple[int, ...]] = (1, 5, 10, 15, 30, 60)
 HIGH_RES_DIAGNOSTIC_MAX_COUNT: Final[int] = 20
+HIGH_RES_5S_ACTIVE_IDS: Final[tuple[int, ...]] = (1, 1861)
+HIGH_RES_5S_TIMEFRAMES: Final[tuple[int, ...]] = (5, 60)
 
 
 def validate_high_res_diagnostic_frame(

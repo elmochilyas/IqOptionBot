@@ -18,6 +18,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 from iqoption_research.connectors.iqoption.protocol import (
     HIGH_RES_DIAGNOSTIC_ACTIVE_IDS,
     HIGH_RES_DIAGNOSTIC_MAX_COUNT,
@@ -30,8 +33,42 @@ from iqoption_research.connectors.iqoption.protocol import (
 )
 
 DEFAULT_HIGH_RES_EVIDENCE_DIR: Final[Path] = Path("data/discovery_evidence/high_resolution")
+DEFAULT_LIVE_OBSERVATIONS_DIR: Final[Path] = Path("data/live_observations")
 DEFAULT_LIVE_OBSERVATION_SECONDS: Final[int] = 300
-MAX_LIVE_OBSERVATION_SECONDS: Final[int] = 600
+MAX_LIVE_OBSERVATION_SECONDS: Final[int] = 14400
+ALLOWED_LIVE_DURATIONS_MIN: Final[tuple[int, ...]] = (5, 30, 60, 240)
+FIVE_SEC_DEPTH_PROBE_TIMESTAMPS: Final[tuple[tuple[str, str], ...]] = (
+    ("oct_15", "2026-10-15T12:00:00+00:00"),
+    ("nov_16", "2026-11-16T12:00:00+00:00"),
+    ("nov_30", "2026-11-30T14:00:00+00:00"),
+)
+FIVE_SEC_PILOT_START_UTC: Final[str] = "2026-11-30T14:00:00+00:00"
+FIVE_SEC_PILOT_END_UTC: Final[str] = "2026-11-30T16:00:00+00:00"
+
+LIVE_OBSERVATION_SCHEMA: Final[pa.Schema] = pa.schema([
+    ("sequence_index", pa.int64()),
+    ("symbol", pa.string()),
+    ("active_id", pa.int64()),
+    ("timeframe_seconds", pa.int64()),
+    ("broker_from_ts", pa.int64()),
+    ("broker_to_ts", pa.int64()),
+    ("broker_at_ts_ns", pa.int64()),
+    ("local_arrival_utc", pa.string()),
+    ("local_arrival_mono_ns", pa.int64()),
+    ("open", pa.float64()),
+    ("high", pa.float64()),
+    ("low", pa.float64()),
+    ("close", pa.float64()),
+    ("bid", pa.float64()),
+    ("ask", pa.float64()),
+    ("has_original_bid", pa.bool_()),
+    ("has_original_ask", pa.bool_()),
+    ("has_genuine_bid_ask", pa.bool_()),
+    ("volume", pa.float64()),
+    ("is_complete", pa.bool_()),
+    ("price_changed", pa.bool_()),
+    ("connection_state", pa.string()),
+])
 _SENSITIVE_KEYS: Final[frozenset[str]] = frozenset({
     "ssid",
     "token",
@@ -173,8 +210,9 @@ def analyze_high_res_probe_candles(
 async def run_high_res_historical_probes(
     client: Any,
     *,
-    recent_end_ts: int,
+    recent_end_ts: int | None = None,
     older_end_ts: int | None = None,
+    custom_windows: Sequence[tuple[str, int]] | None = None,
     active_ids: Sequence[int] = HIGH_RES_DIAGNOSTIC_ACTIVE_IDS,
     timeframes: Sequence[int] = HIGH_RES_DIAGNOSTIC_TIMEFRAMES,
     count: int = 20,
@@ -190,9 +228,14 @@ async def run_high_res_historical_probes(
     bounded_count = max(1, min(int(count), HIGH_RES_DIAGNOSTIC_MAX_COUNT))
     valid_aids = [int(a) for a in active_ids if int(a) in HIGH_RES_DIAGNOSTIC_ACTIVE_IDS]
     valid_tfs = [int(t) for t in timeframes if int(t) in HIGH_RES_DIAGNOSTIC_TIMEFRAMES]
-    windows = [("recent", int(recent_end_ts))]
-    if older_end_ts is not None:
-        windows.append(("older", int(older_end_ts)))
+    if custom_windows is not None:
+        windows = [(str(lbl), int(ts)) for lbl, ts in custom_windows]
+    elif recent_end_ts is not None:
+        windows = [("recent", int(recent_end_ts))]
+        if older_end_ts is not None:
+            windows.append(("older", int(older_end_ts)))
+    else:
+        raise ValueError("Either recent_end_ts or custom_windows must be provided.")
 
     total_steps = len(valid_aids) * len(valid_tfs) * len(windows)
     step = 0
@@ -272,22 +315,85 @@ async def run_high_res_historical_probes(
     }
 
 
+async def run_5s_depth_probes(
+    client: Any,
+    *,
+    active_ids: Sequence[int] = HIGH_RES_DIAGNOSTIC_ACTIVE_IDS,
+    count_per_request: int = HIGH_RES_DIAGNOSTIC_MAX_COUNT,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Run bounded 5s historical depth probes at Oct 15, Nov 16, and Nov 30 boundaries."""
+    windows = [
+        (label, int(datetime.fromisoformat(iso_ts).timestamp()))
+        for label, iso_ts in FIVE_SEC_DEPTH_PROBE_TIMESTAMPS
+    ]
+    report = await run_high_res_historical_probes(
+        client,
+        custom_windows=windows,
+        active_ids=active_ids,
+        timeframes=(5,),
+        count=count_per_request,
+        progress_cb=progress_cb,
+        cancel_check=cancel_check,
+    )
+    report["probe_type"] = "5s_depth_probe"
+    report["requested_timestamps"] = dict(FIVE_SEC_DEPTH_PROBE_TIMESTAMPS)
+    return report
+
+
 @dataclass(frozen=True, slots=True)
 class LiveUpdateRecord:
     """Single passive candle-generated update observation."""
 
+    sequence_index: int
+    symbol: str
+    active_id: int
+    timeframe_seconds: int
     broker_from_ts: int
     broker_to_ts: int
     broker_at_ts_ns: int
+    local_arrival_utc: str
     local_arrival_mono_ns: int
+    open: float | None
+    high: float | None
+    low: float | None
     close: float
+    bid: float | None
+    ask: float | None
+    has_original_bid: bool
+    has_original_ask: bool
+    has_genuine_bid_ask: bool
+    volume: float | None
     is_complete: bool
     price_changed: bool
-    has_genuine_bid_ask: bool
-    volume: int | float | None
+    connection_state: str
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _optional_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num
+
+
+def _write_live_chunk(chunk_path: Path, rows: list[LiveUpdateRecord]) -> None:
+    table = pa.Table.from_pylist([r.to_dict() for r in rows], schema=LIVE_OBSERVATION_SCHEMA)
+    tmp_path = chunk_path.with_suffix(".parquet.tmp")
+    pq.write_table(table, tmp_path, compression="zstd")
+    tmp_path.replace(chunk_path)
+
+
+def _write_live_checkpoint(checkpoint_path: Path, payload: dict[str, Any]) -> None:
+    tmp_path = checkpoint_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(_sanitize(payload), indent=2), encoding="utf-8")
+    tmp_path.replace(checkpoint_path)
 
 
 async def observe_live_candle_updates(
@@ -296,6 +402,10 @@ async def observe_live_candle_updates(
     active_id: int = 1,
     size: int = 60,
     duration_seconds: int = DEFAULT_LIVE_OBSERVATION_SECONDS,
+    root: Path | None = None,
+    session_id: str | None = None,
+    chunk_size: int = 250,
+    flush_interval_seconds: float = 5.0,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -312,17 +422,77 @@ async def observe_live_candle_updates(
 
     bounded_dur = max(1, min(int(duration_seconds), MAX_LIVE_OBSERVATION_SECONDS))
     symbol = "EURUSD" if active_id == 1 else "EURUSD_OP"
+    resolved_session_id = (
+        session_id or f"live_{symbol.lower()}_{size}s_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
+    )
+    session_dir: Path | None = None
+    checkpoint_path: Path | None = None
+    if root is not None:
+        session_dir = root / DEFAULT_LIVE_OBSERVATIONS_DIR / resolved_session_id
+        session_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint_path = session_dir / "checkpoint.json"
+
     queue = ws.subscribe_candles(active_id, size)
     sub_frame = build_candle_subscription_frame(active_id, size)
     await ws.send(MSG_SUBSCRIBE, sub_frame, high_res_diagnostic=True)
 
-    records: list[LiveUpdateRecord] = []
+    sample_records: list[LiveUpdateRecord] = []
+    pending_chunk: list[LiveUpdateRecord] = []
+    chunk_files: list[str] = []
     updates_per_minute: dict[str, int] = {}
     prev_close_by_from: dict[int, float] = {}
+    started_at_utc = datetime.now(UTC).isoformat()
     start_mono = time.monotonic()
+    last_flush_mono = start_mono
     deadline = start_mono + bounded_dur
     status = "OBSERVATION_COMPLETE"
     error_msg: str | None = None
+
+    total_updates = 0
+    partial_updates_count = 0
+    completed_updates_count = 0
+    price_change_updates_count = 0
+    genuine_bid_ask_updates_count = 0
+    has_original_bid_count = 0
+    has_original_ask_count = 0
+
+    def _flush_pending(current_status: str) -> None:
+        nonlocal last_flush_mono
+        if session_dir is None or checkpoint_path is None:
+            pending_chunk.clear()
+            return
+        if pending_chunk:
+            chunk_name = f"part_{len(chunk_files):04d}.parquet"
+            _write_live_chunk(session_dir / chunk_name, pending_chunk)
+            chunk_files.append(chunk_name)
+            pending_chunk.clear()
+        last_flush_mono = time.monotonic()
+        telemetry_snap = (
+            client.stream_candle_telemetry() if hasattr(client, "stream_candle_telemetry") else {}
+        )
+        _write_live_checkpoint(
+            checkpoint_path,
+            {
+                "session_id": resolved_session_id,
+                "symbol": symbol,
+                "active_id": active_id,
+                "timeframe_seconds": size,
+                "duration_seconds": bounded_dur,
+                "status": current_status,
+                "started_at_utc": started_at_utc,
+                "updated_at_utc": datetime.now(UTC).isoformat(),
+                "total_updates": total_updates,
+                "partial_updates_count": partial_updates_count,
+                "completed_updates_count": completed_updates_count,
+                "price_change_updates_count": price_change_updates_count,
+                "genuine_bid_ask_updates_count": genuine_bid_ask_updates_count,
+                "has_original_bid_count": has_original_bid_count,
+                "has_original_ask_count": has_original_ask_count,
+                "chunk_files": list(chunk_files),
+                "telemetry": telemetry_snap,
+                "error": error_msg,
+            },
+        )
 
     try:
         while time.monotonic() < deadline:
@@ -334,12 +504,18 @@ async def observe_live_candle_updates(
                 progress_cb(
                     min(elapsed, bounded_dur),
                     bounded_dur,
-                    f"Observing {symbol} ({active_id}) {size}s: {len(records)} updates",
+                    f"Observing {symbol} ({active_id}) {size}s: {total_updates} updates",
                 )
             remaining = max(0.05, min(1.0, deadline - time.monotonic()))
             try:
                 payload = await asyncio.wait_for(queue.get(), timeout=remaining)
             except TimeoutError:
+                if (
+                    session_dir is not None
+                    and pending_chunk
+                    and (time.monotonic() - last_flush_mono) >= flush_interval_seconds
+                ):
+                    _flush_pending("IN_PROGRESS")
                 continue
             if isinstance(payload, Exception):
                 status = "OBSERVATION_FAILED"
@@ -349,6 +525,7 @@ async def observe_live_candle_updates(
             if raw is None:
                 continue
             arrival_ns = time.monotonic_ns()
+            arrival_utc = datetime.now(UTC).isoformat()
             try:
                 f_ts = int(raw["from"])
                 t_ts = int(raw.get("to") or (f_ts + size))
@@ -363,29 +540,74 @@ async def observe_live_candle_updates(
             p_changed = prev_c is not None and abs(close_val - prev_c) > 1e-12
             prev_close_by_from[f_ts] = close_val
 
+            bid_val = _optional_float(raw.get("bid"))
+            ask_val = _optional_float(raw.get("ask"))
+            has_orig_bid = bid_val is not None
+            has_orig_ask = ask_val is not None
+            genuine_ba = _has_genuine_bid_ask(raw)
+            conn_state = str(
+                getattr(
+                    ws, "connection_state", "AUTHENTICATED" if ws.is_authenticated else "UNKNOWN"
+                )
+            )
+
+            total_updates += 1
+            if is_comp:
+                completed_updates_count += 1
+            else:
+                partial_updates_count += 1
+            if p_changed:
+                price_change_updates_count += 1
+            if genuine_ba:
+                genuine_bid_ask_updates_count += 1
+            if has_orig_bid:
+                has_original_bid_count += 1
+            if has_orig_ask:
+                has_original_ask_count += 1
+
             minute_bucket = str(f_ts)
             updates_per_minute[minute_bucket] = updates_per_minute.get(minute_bucket, 0) + 1
 
-            records.append(
-                LiveUpdateRecord(
-                    broker_from_ts=f_ts,
-                    broker_to_ts=t_ts,
-                    broker_at_ts_ns=at_ns,
-                    local_arrival_mono_ns=arrival_ns,
-                    close=close_val,
-                    is_complete=is_comp,
-                    price_changed=p_changed,
-                    has_genuine_bid_ask=_has_genuine_bid_ask(raw),
-                    volume=raw.get("volume"),
-                )
+            rec = LiveUpdateRecord(
+                sequence_index=total_updates,
+                symbol=symbol,
+                active_id=active_id,
+                timeframe_seconds=size,
+                broker_from_ts=f_ts,
+                broker_to_ts=t_ts,
+                broker_at_ts_ns=at_ns,
+                local_arrival_utc=arrival_utc,
+                local_arrival_mono_ns=arrival_ns,
+                open=_optional_float(raw.get("open")),
+                high=_optional_float(raw.get("max")),
+                low=_optional_float(raw.get("min")),
+                close=close_val,
+                bid=bid_val,
+                ask=ask_val,
+                has_original_bid=has_orig_bid,
+                has_original_ask=has_orig_ask,
+                has_genuine_bid_ask=genuine_ba,
+                volume=_optional_float(raw.get("volume")),
+                is_complete=is_comp,
+                price_changed=p_changed,
+                connection_state=conn_state,
             )
+            if len(sample_records) < 50:
+                sample_records.append(rec)
+            pending_chunk.append(rec)
+            if len(pending_chunk) >= max(1, chunk_size) or (
+                session_dir is not None
+                and (time.monotonic() - last_flush_mono) >= flush_interval_seconds
+            ):
+                _flush_pending("IN_PROGRESS")
     finally:
         with contextlib.suppress(Exception):
             await ws.send(MSG_UNSUBSCRIBE, sub_frame, high_res_diagnostic=True)
         ws.unsubscribe_candles(active_id, size)
-
-    if status == "OBSERVATION_COMPLETE" and not records:
-        status = "EMPTY_OBSERVATION"
+        if status == "OBSERVATION_COMPLETE" and total_updates == 0:
+            status = "EMPTY_OBSERVATION"
+        with contextlib.suppress(Exception):
+            _flush_pending(status)
 
     telemetry = (
         client.stream_candle_telemetry() if hasattr(client, "stream_candle_telemetry") else {}
@@ -393,19 +615,25 @@ async def observe_live_candle_updates(
     return {
         "observed_at_utc": datetime.now(UTC).isoformat(),
         "status": status,
+        "session_id": resolved_session_id,
+        "session_dir": str(session_dir) if session_dir is not None else None,
+        "checkpoint_path": str(checkpoint_path) if checkpoint_path is not None else None,
+        "chunk_files": list(chunk_files),
         "symbol": symbol,
         "active_id": active_id,
         "timeframe_seconds": size,
         "duration_seconds": bounded_dur,
-        "total_updates": len(records),
-        "partial_updates_count": sum(1 for r in records if not r.is_complete),
-        "completed_updates_count": sum(1 for r in records if r.is_complete),
-        "price_change_updates_count": sum(1 for r in records if r.price_changed),
-        "genuine_bid_ask_updates_count": sum(1 for r in records if r.has_genuine_bid_ask),
+        "total_updates": total_updates,
+        "partial_updates_count": partial_updates_count,
+        "completed_updates_count": completed_updates_count,
+        "price_change_updates_count": price_change_updates_count,
+        "genuine_bid_ask_updates_count": genuine_bid_ask_updates_count,
+        "has_original_bid_count": has_original_bid_count,
+        "has_original_ask_count": has_original_ask_count,
         "updates_per_minute": updates_per_minute,
         "telemetry": telemetry,
         "error": error_msg,
-        "sample_updates": [r.to_dict() for r in records[:50]],
+        "sample_updates": [r.to_dict() for r in sample_records],
         "note": (
             "Passive candle-generated observation only. Repeated intraminute updates are NOT "
             "independent completed candles or a tick stream; fallback bid/ask are excluded."

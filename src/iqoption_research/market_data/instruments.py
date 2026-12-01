@@ -97,7 +97,7 @@ EURUSD_OP: Final[Instrument] = Instrument(
     digits=6,
     is_otc=False,
     product_classification="OPTIONS_PRODUCT",
-    supported_sizes=(CandleSize.MIN_1,),
+    supported_sizes=(CandleSize.SEC_5, CandleSize.MIN_1),
     source_venue="iqoption_options_market_data",
     mapping_provenance=OPTIONS_MARKET_DATA_PROVENANCE,
 )

@@ -452,11 +452,12 @@ class ResearchDatasetManager:
                 f"(expected {inst.symbol} / {inst.active_id}, non-OTC)"
             )
 
-        # Verify timeframe
-        if entry.candle_size_seconds != 60:
+        # Verify timeframe (M1=60s for all regular instruments; S5=5s only for EURUSD/EURUSD_OP)
+        allowed_tfs = {5, 60} if inst.symbol in {"EURUSD", "EURUSD_OP"} else {60}
+        if entry.candle_size_seconds not in allowed_tfs:
             raise DatasetIntegrityError(
                 f"Catalog parquet source {s.source_id} timeframe mismatch: "
-                f"catalog candle_size_seconds={entry.candle_size_seconds} != 60"
+                f"catalog candle_size_seconds={entry.candle_size_seconds} not in {sorted(allowed_tfs)}"
             )
 
         # Verify synthetic / OTC flags
@@ -654,9 +655,15 @@ class ResearchDatasetManager:
                     elif entry.is_synthetic:
                         is_eligible = False
                         reason = "INELIGIBLE_SYNTHETIC_DATA"
-                    elif entry.candle_size_seconds != 60:
+                    elif entry.candle_size_seconds not in {5, 60}:
                         is_eligible = False
                         reason = f"INELIGIBLE_TIMEFRAME_{entry.candle_size_seconds}"
+                    elif entry.candle_size_seconds == 5 and entry.symbol not in {
+                        "EURUSD",
+                        "EURUSD_OP",
+                    }:
+                        is_eligible = False
+                        reason = f"INELIGIBLE_5S_SYMBOL_{entry.symbol}"
                     elif entry.candle_count <= 0:
                         is_eligible = False
                         reason = "INELIGIBLE_EMPTY_DATASET"
@@ -1078,7 +1085,11 @@ class ResearchDatasetManager:
             content_digest = hashlib.sha256(
                 f"{retained_candles[0].from_ts}_{retained_candles[-1].to_ts}_{len(retained_candles)}".encode()
             ).hexdigest()[:12]
-            snapshot_id = f"rds_{retained_candles[0].symbol.lower()}_m1_{date_str}_{content_digest}"
+            tf_sec = int(retained_candles[0].size)
+            tf_tag = "m1" if tf_sec == 60 else f"s{tf_sec}"
+            snapshot_id = (
+                f"rds_{retained_candles[0].symbol.lower()}_{tf_tag}_{date_str}_{content_digest}"
+            )
         else:
             if ".." in snapshot_id or "/" in snapshot_id or "\\" in snapshot_id:
                 raise DatasetManagerError(

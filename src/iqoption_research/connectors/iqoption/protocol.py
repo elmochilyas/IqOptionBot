@@ -24,6 +24,7 @@ MSG_BALANCES = "balances"
 MSG_GET_PROFILE = "get-profile"
 MSG_GET_BALANCES = "get-balances"
 MSG_GET_CANDLES = "get-candles"
+MSG_GET_INITIALIZATION_DATA = "get-initialization-data"
 MSG_SUBSCRIBE = "subscribeMessage"
 MSG_UNSUBSCRIBE = "unsubscribeMessage"
 MSG_CANDLE_GENERATED = "candle-generated"
@@ -44,6 +45,7 @@ ALLOWED_OUTGOING_SEND_MESSAGES: frozenset[str] = frozenset({
     MSG_GET_CANDLES,
     MSG_GET_PROFILE,
     MSG_GET_BALANCES,
+    MSG_GET_INITIALIZATION_DATA,
 })
 
 ALLOWED_OUTGOING_SUBSCRIPTION_NAMES: frozenset[str] = frozenset({
@@ -135,6 +137,20 @@ class OutgoingGetBalancesRequestFrame(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: Literal["sendMessage"]
     msg: OutgoingGetBalancesRequestMsg
+    request_id: str | None = None
+
+
+class OutgoingGetInitializationDataRequestMsg(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Literal["get-initialization-data"]
+    version: str = Field(default="4.0", pattern=r"^[0-9]+(\.[0-9]+)*$")
+    body: dict[str, Any] = Field(default_factory=dict, max_length=0)
+
+
+class OutgoingGetInitializationDataRequestFrame(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Literal["sendMessage"]
+    msg: OutgoingGetInitializationDataRequestMsg
     request_id: str | None = None
 
 
@@ -447,6 +463,8 @@ def validate_outgoing_frame(frame: dict[str, Any]) -> None:
                 OutgoingGetProfileRequestFrame.model_validate(frame)
             elif inner_name == MSG_GET_BALANCES:
                 OutgoingGetBalancesRequestFrame.model_validate(frame)
+            elif inner_name == MSG_GET_INITIALIZATION_DATA:
+                OutgoingGetInitializationDataRequestFrame.model_validate(frame)
             else:
                 raise TradingNotAllowedError(f"Unhandled sendMessage operation: {inner_name!r}")
         elif name == MSG_GET_PROFILE:
@@ -495,6 +513,12 @@ def validate_spot_market_data_frame(
         if (
             inner_name in (MSG_GET_PROFILE, MSG_GET_BALANCES)
             and msg.get("version") == "1.0"
+            and msg.get("body") == {}
+        ):
+            return
+        if (
+            inner_name == MSG_GET_INITIALIZATION_DATA
+            and msg.get("version") == "4.0"
             and msg.get("body") == {}
         ):
             return

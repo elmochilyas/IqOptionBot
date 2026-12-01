@@ -337,6 +337,25 @@ class CollectionCenterPanel:
         )
         self.btn_multi_asset_backfill.pack(side="right")
 
+        # 8. Operator Instrument Discovery & M1 Availability Probe
+        ttk.Label(cfg_frame, text="Discovery & Probe:").grid(row=10, column=0, sticky="w", pady=4)
+        disc_frame = ttk.Frame(cfg_frame)
+        disc_frame.grid(row=10, column=1, sticky="ew", pady=4, padx=4)
+        self.btn_discover_instruments = ttk.Button(
+            disc_frame,
+            text="Discover Market Instruments",
+            command=self._discover_market_instruments,
+            width=25,
+        )
+        self.btn_discover_instruments.pack(side="left", padx=(0, 6))
+        self.btn_probe_m1 = ttk.Button(
+            disc_frame,
+            text="Probe M1 Availability",
+            command=self._probe_m1_availability,
+            width=20,
+        )
+        self.btn_probe_m1.pack(side="left")
+
     def _make_preset_handler(self, days: int) -> Callable[[], None]:
         return lambda: self._apply_preset(days)
 
@@ -1229,6 +1248,136 @@ class CollectionCenterPanel:
 
         self._worker_thread = threading.Thread(target=_worker, daemon=True)
         self._worker_thread.start()
+
+    def _discover_market_instruments(self) -> None:
+        """Operator-initiated read-only instrument metadata discovery."""
+        selected_account_label = self.combo_account.get()
+        selected_account_id = self._accounts_map.get(selected_account_label)
+        if not selected_account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Select an authorized broker account from the vault before discovering instruments.",
+            )
+            return
+        if not messagebox.askyesno(
+            "Confirm Read-Only Discovery",
+            "Connect in strict read-only mode to query get-initialization-data for "
+            "EURUSD, GBPUSD, USDJPY, and EURGBP? No orders or balance switches will occur.",
+        ):
+            return
+
+        self._log("Starting operator-authorized read-only instrument discovery...")
+
+        def _worker() -> None:
+            import asyncio
+
+            from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+            from iqoption_research.market_data.instrument_discovery import save_discovery_evidence
+
+            async def _run() -> tuple[dict[str, Any], Path]:
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True, account_id=selected_account_id
+                )
+                try:
+                    res = await client.discover_instruments()
+                    out = save_discovery_evidence(
+                        self.coordinator.repo_root, res, prefix="discovery"
+                    )
+                    return res, out
+                finally:
+                    await cleanup()
+
+            try:
+                res, out_path = asyncio.run(_run())
+
+                def _done() -> None:
+                    self._log(f"Discovery saved (sanitized): {out_path}")
+                    for item in res.get("instruments", []):
+                        self._log(
+                            f"  {item['symbol']} | id={item['active_id']} | otc={item['is_otc']} | "
+                            f"type={item['instrument_type']} | prec={item['precision']} | "
+                            f"enabled={item['enabled']} | candle_verified={item['candle_availability_verified']}"
+                        )
+
+                self._dispatch_to_ui(_done)
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+                self._dispatch_to_ui(lambda: self._log(f"Discovery failed: {err}"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _probe_m1_availability(self) -> None:
+        """Operator-initiated bounded 10-bar M1 availability probe for the selected symbol."""
+        sym = self.combo_symbol.get().strip().upper()
+        selected_account_label = self.combo_account.get()
+        selected_account_id = self._accounts_map.get(selected_account_label)
+        if not selected_account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Select an authorized broker account before probing M1 availability.",
+            )
+            return
+        from iqoption_research.market_data.instruments import InstrumentRegistry
+
+        try:
+            inst = InstrumentRegistry.get(sym)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning(
+                "Unverified Instrument",
+                f"{sym} is not yet verified/registered ({exc}). Run Discover Market Instruments first.",
+            )
+            return
+
+        start_iso = self.entry_start_utc.get().strip()
+        from iqoption_research.market_data.sessions import parse_explicit_utc_datetime
+
+        probe_end_ts = int(parse_explicit_utc_datetime(start_iso).timestamp()) + 600
+
+        if not messagebox.askyesno(
+            "Confirm Read-Only M1 Probe",
+            f"Run bounded 10-bar M1 read-only probe for {inst.symbol} (active_id={inst.active_id}) "
+            f"ending at {probe_end_ts}?",
+        ):
+            return
+
+        def _worker() -> None:
+            import asyncio
+
+            from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+            from iqoption_research.market_data.instrument_discovery import save_discovery_evidence
+
+            async def _run() -> tuple[dict[str, Any], Path]:
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True, account_id=selected_account_id
+                )
+                try:
+                    res = await client.probe_candle_availability(
+                        symbol=inst.symbol,
+                        active_id=inst.active_id,
+                        endtime=probe_end_ts,
+                        size=60,
+                        count=10,
+                    )
+                    out = save_discovery_evidence(
+                        self.coordinator.repo_root, res, prefix="m1_probe"
+                    )
+                    return res, out
+                finally:
+                    await cleanup()
+
+            try:
+                res, out_path = asyncio.run(_run())
+                self._dispatch_to_ui(
+                    lambda: self._log(
+                        f"M1 Probe [{res['symbol']} id={res['active_id']}]: {res['status']} "
+                        f"(count={res.get('returned_count', 0)}) -> {out_path}"
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+                self._dispatch_to_ui(lambda: self._log(f"M1 Probe failed: {err}"))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_collection_progress(
         self, prog: CollectionProgress, generation: int, job_id: str

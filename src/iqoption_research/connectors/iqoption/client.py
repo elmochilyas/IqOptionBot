@@ -809,3 +809,96 @@ class AsyncIQOption:
                 "even though this client only calls read-only methods."
             ),
         }
+
+    async def discover_instruments(
+        self,
+        *,
+        target_symbols: tuple[str, ...] = ("EURUSD", "GBPUSD", "USDJPY", "EURGBP"),
+    ) -> dict[str, Any]:
+        """Query broker initialization metadata in strict read-only mode.
+
+        Never places orders, never switches balances, and never automatically
+        registers unverified instruments.
+        """
+        from iqoption_research.market_data.instrument_discovery import (
+            parse_initialization_data_actives,
+        )
+
+        self.assert_read_only()
+        ws = self._ws
+        if ws is None or not ws.is_authenticated:
+            raise ConnectionError("Client must be connected and authenticated before discovery.")
+
+        req_id = f"init-{next(self._request_counter)}"
+        inner = {"name": "get-initialization-data", "version": "4.0", "body": {}}
+        response = await ws.send_and_wait(
+            "sendMessage",
+            inner,
+            request_id=req_id,
+            timeout=self._config.request_timeout,
+        )
+        items = parse_initialization_data_actives(response, target_symbols=target_symbols)
+        return {
+            "discovered_at_utc": datetime.now(UTC).isoformat(),
+            "target_symbols": list(target_symbols),
+            "count": len(items),
+            "instruments": [item.to_dict() for item in items],
+            "note": (
+                "Metadata only. Discovered instruments are NOT automatically registered "
+                "and candle availability is NOT yet independently verified."
+            ),
+        }
+
+    async def probe_candle_availability(
+        self,
+        *,
+        symbol: str,
+        active_id: int,
+        endtime: int,
+        size: int = 60,
+        count: int = 10,
+    ) -> dict[str, Any]:
+        """Bounded read-only M1 availability probe for a candidate regular-market instrument."""
+        self.assert_read_only()
+        ws = self._ws
+        if ws is None or not ws.is_authenticated:
+            raise ConnectionError("Client must be connected and authenticated before probing.")
+
+        bounded_count = max(1, min(int(count), 20))
+        if (
+            active_id not in self._config.spot_allowed_active_ids
+            or size not in self._config.spot_allowed_timeframes
+        ):
+            return {
+                "symbol": symbol,
+                "active_id": int(active_id),
+                "size": int(size),
+                "status": "BLOCKED_ALLOWLIST",
+                "candle_availability_verified": False,
+                "reason": (
+                    f"active_id={active_id} size={size} is outside spot_allowed_active_ids="
+                    f"{self._config.spot_allowed_active_ids}. Verify discovery metadata first "
+                    "and update allowlist before probing/backfilling."
+                ),
+            }
+
+        req_id = f"probe-{next(self._request_counter)}"
+        inner = build_get_candles_frame(int(active_id), int(size), int(endtime), bounded_count)
+        response = await ws.send_and_wait(
+            "sendMessage",
+            inner,
+            request_id=req_id,
+            timeout=self._config.request_timeout,
+        )
+        raw_candles = self._extract_candles(response)
+        timestamps = [int(c["from"]) for c in raw_candles if "from" in c]
+        return {
+            "symbol": symbol,
+            "active_id": int(active_id),
+            "size": int(size),
+            "status": "VERIFIED_AVAILABLE" if raw_candles else "NO_CANDLES_RETURNED",
+            "candle_availability_verified": bool(raw_candles),
+            "returned_count": len(raw_candles),
+            "min_from_ts": min(timestamps) if timestamps else None,
+            "max_from_ts": max(timestamps) if timestamps else None,
+        }

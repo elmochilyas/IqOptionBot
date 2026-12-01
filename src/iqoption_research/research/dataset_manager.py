@@ -409,11 +409,21 @@ class ResearchDatasetManager:
                 f"Catalog parquet source {s.source_id} path is not a file: {s.path}"
             )
 
-        # Verify symbol and active_id
-        if entry.symbol != "EURUSD" or entry.active_id != 1:
+        # Verify symbol and active_id against registered regular-market instruments
+        from iqoption_research.market_data.instruments import InstrumentRegistry
+
+        try:
+            inst = InstrumentRegistry.get(entry.symbol)
+        except Exception as exc:
+            raise DatasetIntegrityError(
+                f"Catalog parquet source {s.source_id} unsupported instrument: "
+                f"catalog symbol={entry.symbol}, active_id={entry.active_id}"
+            ) from exc
+        if inst.is_otc or entry.active_id != inst.active_id:
             raise DatasetIntegrityError(
                 f"Catalog parquet source {s.source_id} instrument mismatch: "
-                f"catalog symbol={entry.symbol}, active_id={entry.active_id} (expected EURUSD / 1)"
+                f"catalog symbol={entry.symbol}, active_id={entry.active_id} "
+                f"(expected {inst.symbol} / {inst.active_id}, non-OTC)"
             )
 
         # Verify timeframe

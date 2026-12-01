@@ -57,6 +57,19 @@ def evaluate_wallet_conflicts(
     return False, decision, ()
 
 
+class AccountEvidenceSource(StrEnum):
+    """Provenance of the account evidence used by a PAPER safety pre-flight.
+
+    LOCAL_SIMULATION is an explicitly constructed in-process PAPER fixture. Only
+    this source may have its verification timestamp refreshed by the local PAPER
+    path. AUTHORITATIVE_BROKER evidence comes from the read-only broker transport
+    and is never refreshed, replaced, guessed, or fabricated locally.
+    """
+
+    LOCAL_SIMULATION = "local_simulation"
+    AUTHORITATIVE_BROKER = "authoritative_broker"
+
+
 class PracticeSafetyVerdict(StrEnum):
     """Fine-grained safety verdict for execution pre-flight checks."""
 
@@ -137,6 +150,7 @@ class PracticeAccountSafetyValidator:
         current_session_id: str | None = None,
         verified_session_id: str | None = None,
         has_authoritative_active_indicator: bool = True,
+        account_evidence_source: AccountEvidenceSource = AccountEvidenceSource.AUTHORITATIVE_BROKER,
     ) -> PracticeSafetyCheck:
         """Evaluate pre-flight safety before any simulated or future execution step."""
         now = current_ts if current_ts is not None else time.time()
@@ -285,6 +299,13 @@ class PracticeAccountSafetyValidator:
                     message="Ambiguous or conflicting practice balances detected.",
                 )
 
+        if account_evidence_source is AccountEvidenceSource.LOCAL_SIMULATION:
+            message = (
+                "LOCAL PAPER fixture only: no broker account verified; genuine broker "
+                "execution disabled. Local-simulation pre-flight check passed."
+            )
+        else:
+            message = "Verified active PRACTICE account. Pre-flight check passed."
         return PracticeSafetyCheck(
             verdict=PracticeSafetyVerdict.PERMITTED_PRACTICE,
             is_safe_to_execute=True,
@@ -292,7 +313,7 @@ class PracticeAccountSafetyValidator:
             active_balance_id=resolved_bal_id,
             active_balance_type=int(matched_bal.type.value),
             verification_age_seconds=age,
-            message="Verified active PRACTICE account. Pre-flight check passed.",
+            message=message,
         )
 
 

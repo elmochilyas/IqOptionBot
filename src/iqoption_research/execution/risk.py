@@ -13,6 +13,8 @@ Guarantees:
 
 from __future__ import annotations
 
+import math
+import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal
@@ -204,6 +206,7 @@ class OperationalRiskManager:
         self._kill_switch_active = False
         self._cooldown_until_ts: float = 0.0
         self._halt_reason: str = ""
+        self._halt_ts: float | None = None
         self._session_trades_count: int = 0
         self._session_initial_balance: float | None = None
         self._daily_realized_loss: float = 0.0
@@ -221,6 +224,7 @@ class OperationalRiskManager:
             "kill_switch_active": self._kill_switch_active,
             "cooldown_until_ts": self._cooldown_until_ts,
             "halt_reason": self._halt_reason,
+            "halt_ts": self._halt_ts,
             "session_trades_count": self._session_trades_count,
             "session_initial_balance": self._session_initial_balance,
             "daily_realized_loss": self._daily_realized_loss,
@@ -238,6 +242,7 @@ class OperationalRiskManager:
         circuit_state: CircuitBreakerState | str | None = None,
         kill_switch_active: bool | None = None,
         halt_reason: str | None = None,
+        halt_ts: float | None = None,
         cooldown_until_ts: float | None = None,
     ) -> None:
         """Restore persisted risk counters and fail-closed halts across restart."""
@@ -255,6 +260,8 @@ class OperationalRiskManager:
             self._kill_switch_active = bool(kill_switch_active)
         if halt_reason is not None:
             self._halt_reason = halt_reason
+        if halt_ts is not None:
+            self._halt_ts = float(halt_ts)
         if cooldown_until_ts is not None:
             self._cooldown_until_ts = float(cooldown_until_ts)
 
@@ -277,14 +284,65 @@ class OperationalRiskManager:
     def halt_reason(self) -> str:
         return self._halt_reason
 
+    @property
+    def halt_ts(self) -> float | None:
+        """Wall-clock timestamp of the original halt, when known."""
+        return self._halt_ts
+
+    @property
+    def gross_realized_loss(self) -> float:
+        """Sum of absolute realized losses under the configured daily-loss basis."""
+        return float(self._daily_realized_loss)
+
+    @property
+    def daily_net_pnl(self) -> float:
+        """Net simulated P&L realized so far in this session."""
+        return float(self._daily_net_pnl)
+
+    @property
+    def remaining_daily_loss_budget(self) -> float:
+        """Remaining realized-loss budget for operator disclosure only.
+
+        This is deliberately not a worst-case exposure cap. Orders already open
+        can still lose more than this remainder; ``potential_total_gross_loss``
+        in the status snapshot exposes that combined exposure explicitly.
+        """
+        realized = (
+            self._daily_realized_loss
+            if self.config.daily_loss_basis == "gross_realized"
+            else max(0.0, -self._daily_net_pnl)
+        )
+        return max(0.0, float(self.config.max_daily_loss) - float(realized))
+
+    def _latch_halt(
+        self,
+        state: CircuitBreakerState,
+        reason: str,
+        *,
+        now_ts: float | None,
+    ) -> str:
+        """Latch a halt deterministically while preserving the original cause.
+
+        Later rejections must never overwrite which condition first stopped the
+        session. A restored or already-latched breaker keeps its original reason
+        and timestamp.
+        """
+        if self.is_halted:
+            return self._halt_reason
+        self._circuit_state = state
+        self._halt_reason = reason
+        self._halt_ts = float(now_ts) if now_ts is not None else time.time()
+        return self._halt_reason
+
     def trip_circuit_breaker(
         self,
         state: CircuitBreakerState = CircuitBreakerState.HALTED_KILL_SWITCH,
         reason: str = "Circuit breaker tripped",
+        *,
+        now_ts: float | None = None,
     ) -> None:
         """Immediately latch the circuit breaker into a halted state."""
-        self._circuit_state = state
-        self._halt_reason = reason
+        self._latch_halt(state, reason, now_ts=now_ts)
         if state == CircuitBreakerState.HALTED_KILL_SWITCH:
             self._kill_switch_active = True
 
@@ -310,6 +368,7 @@ class OperationalRiskManager:
         self._kill_switch_active = False
         self._cooldown_until_ts = 0.0
         self._halt_reason = ""
+        self._halt_ts = None
         self._daily_realized_loss = 0.0
         self._daily_net_pnl = 0.0
         if current_balance is not None:
@@ -445,11 +504,16 @@ class OperationalRiskManager:
         # 3. Cooldown check & minimum inter-order interval check
         if current_ts < self._cooldown_until_ts:
             remaining = self._cooldown_until_ts - current_ts
+            # A genuine sub-100 ms cooldown must never be reported as
+            # "0.0s remaining": that reads as a completed cooldown and
+            # contradicts the rejection. Report the smallest truthful
+            # non-zero remainder at 0.01s resolution; behavior is unchanged.
+            remaining = max(0.01, math.ceil(remaining * 100.0) / 100.0)
             return RiskDecision(
                 permitted=False,
                 approved_stake=0.0,
                 reason=RiskRejectionReason.COOLDOWN_ACTIVE,
-                message=f"Cooldown active: {remaining:.1f}s remaining.",
+                message=f"Cooldown active: {remaining:.2f}s remaining.",
                 circuit_state=CircuitBreakerState.COOLDOWN_ACTIVE,
             )
         if (
@@ -486,16 +550,19 @@ class OperationalRiskManager:
         if not is_replay and proposal.candle_to_ts > 0.0:
             feed_age = current_ts - proposal.candle_to_ts
             if feed_age > self.config.stale_market_data_threshold_seconds:
-                self._circuit_state = CircuitBreakerState.HALTED_DATA_STALENESS
-                self._halt_reason = (
-                    f"Market data stale: age {feed_age:.1f}s exceeds "
-                    f"{self.config.stale_market_data_threshold_seconds:.1f}s"
+                halt_reason = self._latch_halt(
+                    CircuitBreakerState.HALTED_DATA_STALENESS,
+                    (
+                        f"Market data stale: age {feed_age:.1f}s exceeds "
+                        f"{self.config.stale_market_data_threshold_seconds:.1f}s"
+                    ),
+                    now_ts=current_ts,
                 )
                 return RiskDecision(
                     permitted=False,
                     approved_stake=0.0,
                     reason=RiskRejectionReason.STALE_MARKET_DATA,
-                    message=self._halt_reason,
+                    message=halt_reason,
                     circuit_state=self._circuit_state,
                 )
 
@@ -517,28 +584,34 @@ class OperationalRiskManager:
 
         # 7. Session trades count limit
         if self._session_trades_count >= self.config.max_trades_per_session:
-            self._circuit_state = CircuitBreakerState.HALTED_MAX_TRADES
-            self._halt_reason = f"Max session trades reached: {self._session_trades_count}"
+            halt_reason = self._latch_halt(
+                CircuitBreakerState.HALTED_MAX_TRADES,
+                f"Max session trades reached: {self._session_trades_count}",
+                now_ts=current_ts,
+            )
             return RiskDecision(
                 permitted=False,
                 approved_stake=0.0,
                 reason=RiskRejectionReason.EXCEEDS_MAX_TRADES,
-                message=self._halt_reason,
+                message=halt_reason,
                 circuit_state=self._circuit_state,
             )
 
         # 8. Consecutive losses check
         if portfolio.consecutive_losses >= self.config.max_consecutive_losses:
-            self._circuit_state = CircuitBreakerState.HALTED_CONSECUTIVE_LOSS
-            self._halt_reason = (
-                f"Consecutive losses limit breached: "
-                f"{portfolio.consecutive_losses} >= {self.config.max_consecutive_losses}"
+            halt_reason = self._latch_halt(
+                CircuitBreakerState.HALTED_CONSECUTIVE_LOSS,
+                (
+                    f"Consecutive losses limit breached: "
+                    f"{portfolio.consecutive_losses} >= {self.config.max_consecutive_losses}"
+                ),
+                now_ts=current_ts,
             )
             return RiskDecision(
                 permitted=False,
                 approved_stake=0.0,
                 reason=RiskRejectionReason.CONSECUTIVE_LOSS_LIMIT,
-                message=self._halt_reason,
+                message=halt_reason,
                 circuit_state=self._circuit_state,
             )
 
@@ -549,32 +622,38 @@ class OperationalRiskManager:
             else max(0.0, -self._daily_net_pnl)
         )
         if daily_loss >= self.config.max_daily_loss:
-            self._circuit_state = CircuitBreakerState.HALTED_DAILY_LOSS
-            self._halt_reason = (
-                f"Daily loss limit breached ({self.config.daily_loss_basis}): "
-                f"${daily_loss:.2f} >= ${self.config.max_daily_loss:.2f}"
+            halt_reason = self._latch_halt(
+                CircuitBreakerState.HALTED_DAILY_LOSS,
+                (
+                    f"Daily loss limit breached ({self.config.daily_loss_basis}): "
+                    f"${daily_loss:.2f} >= ${self.config.max_daily_loss:.2f}"
+                ),
+                now_ts=current_ts,
             )
             return RiskDecision(
                 permitted=False,
                 approved_stake=0.0,
                 reason=RiskRejectionReason.DAILY_LOSS_LIMIT,
-                message=self._halt_reason,
+                message=halt_reason,
                 circuit_state=self._circuit_state,
             )
 
         # 10. Maximum drawdown check
         if portfolio.max_drawdown_pct >= self.config.max_daily_drawdown_pct:
-            self._circuit_state = CircuitBreakerState.HALTED_DRAWDOWN
-            self._halt_reason = (
-                f"Drawdown limit breached: "
-                f"{portfolio.max_drawdown_pct * 100:.1f}% >= "
-                f"{self.config.max_daily_drawdown_pct * 100:.1f}%"
+            halt_reason = self._latch_halt(
+                CircuitBreakerState.HALTED_DRAWDOWN,
+                (
+                    f"Drawdown limit breached: "
+                    f"{portfolio.max_drawdown_pct * 100:.1f}% >= "
+                    f"{self.config.max_daily_drawdown_pct * 100:.1f}%"
+                ),
+                now_ts=current_ts,
             )
             return RiskDecision(
                 permitted=False,
                 approved_stake=0.0,
                 reason=RiskRejectionReason.DRAWDOWN_LIMIT,
-                message=self._halt_reason,
+                message=halt_reason,
                 circuit_state=self._circuit_state,
             )
 
@@ -678,12 +757,17 @@ class OperationalRiskManager:
             if self.config.loss_cooldown_seconds > 0.0:
                 self._cooldown_until_ts = settled_ts + self.config.loss_cooldown_seconds
 
-            # Check consecutive losses and daily loss thresholds
+            # Check consecutive losses and daily loss thresholds. The first
+            # condition to halt owns the reason and wall-clock timestamp; later
+            # settlements never rewrite the original cause.
             if portfolio.consecutive_losses >= self.config.max_consecutive_losses:
-                self._circuit_state = CircuitBreakerState.HALTED_CONSECUTIVE_LOSS
-                self._halt_reason = (
-                    f"Consecutive loss streak ({portfolio.consecutive_losses}) "
-                    f"tripped circuit breaker."
+                self._latch_halt(
+                    CircuitBreakerState.HALTED_CONSECUTIVE_LOSS,
+                    (
+                        f"Consecutive loss streak ({portfolio.consecutive_losses}) "
+                        "tripped circuit breaker."
+                    ),
+                    now_ts=settled_ts,
                 )
 
             if self.config.daily_loss_basis == "gross_realized":
@@ -691,16 +775,20 @@ class OperationalRiskManager:
             else:
                 daily_loss = max(0.0, -self._daily_net_pnl)
             if daily_loss >= self.config.max_daily_loss:
-                self._circuit_state = CircuitBreakerState.HALTED_DAILY_LOSS
-                self._halt_reason = (
-                    f"Daily loss limit ({self.config.daily_loss_basis}: ${daily_loss:.2f}) "
-                    "tripped circuit breaker."
+                self._latch_halt(
+                    CircuitBreakerState.HALTED_DAILY_LOSS,
+                    (
+                        f"Daily loss limit ({self.config.daily_loss_basis}: ${daily_loss:.2f}) "
+                        "tripped circuit breaker."
+                    ),
+                    now_ts=settled_ts,
                 )
 
         if portfolio.max_drawdown_pct >= self.config.max_daily_drawdown_pct:
-            self._circuit_state = CircuitBreakerState.HALTED_DRAWDOWN
-            self._halt_reason = (
-                f"Drawdown ({portfolio.max_drawdown_pct * 100:.1f}%) tripped circuit breaker."
+            self._latch_halt(
+                CircuitBreakerState.HALTED_DRAWDOWN,
+                f"Drawdown ({portfolio.max_drawdown_pct * 100:.1f}%) tripped circuit breaker.",
+                now_ts=settled_ts,
             )
 
     def emergency_stop(

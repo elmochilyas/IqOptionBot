@@ -122,6 +122,7 @@ class MarketObservationAdapter:
         self._feed_gaps_count: int = 0
         self._history: list[ObservationEvent] = []
         self._closures: list[MarketClosureWindow] = []
+        self._last_validation: StreamValidationResult | None = None
 
     def register_market_closure(self, start_ts: float, end_ts: float, *, reason: str = "") -> None:
         """Register a scheduled closure so watchdog silence is not treated as failure."""
@@ -192,6 +193,35 @@ class MarketObservationAdapter:
     def latest_candle(self) -> Candle | None:
         return self._previous_candle
 
+    @property
+    def last_validation(self) -> StreamValidationResult | None:
+        """Validation verdict of the most recently processed candidate candle."""
+        return self._last_validation
+
+    def restore_continuity(
+        self,
+        candle: Candle,
+        *,
+        now_ts: float | None = None,
+        record_fresh_arrival: bool = False,
+    ) -> None:
+        """Install a verified completed candle as the continuity anchor.
+
+        Callers must have already validated symbol, timeframe, completeness,
+        provenance and chronological order. Backfilled history is anchored
+        without a fresh heartbeat; only a later genuine completed stream candle
+        may refresh feed health and permit new decisions.
+        """
+        if candle.symbol.strip().upper() != self.symbol:
+            raise ValueError("Recovery anchor symbol does not match configured symbol")
+        if int(candle.size.value) != int(self.candle_size_seconds):
+            raise ValueError("Recovery anchor timeframe does not match configured timeframe")
+        if not candle.is_complete:
+            raise ValueError("Recovery anchor must be a completed candle")
+        self._previous_candle = candle
+        if record_fresh_arrival:
+            self.heartbeat_monitor.record_candle_arrival(float(candle.to_ts), arrival_ts=now_ts)
+
     def assert_mode_permission(self) -> None:
         """Enforces that OBSERVE_ONLY mode cannot execute without explicit authorization."""
         if self.mode == ObservationMode.OBSERVE_ONLY and not self.is_observe_only_authorized:
@@ -236,6 +266,7 @@ class MarketObservationAdapter:
             health = self.evaluate_feed_health(now)
             self._rejected_candles_count += 1
             self._invalid_candles_count += 1
+            self._last_validation = val_res
             event = ObservationEvent(
                 candle=candle,
                 is_valid=False,
@@ -266,6 +297,7 @@ class MarketObservationAdapter:
 
         # Combined validity
         is_acceptable = val_res.is_valid and drift_res.is_acceptable
+        self._last_validation = val_res
 
         if is_acceptable:
             self.heartbeat_monitor.record_candle_arrival(float(candle.to_ts), arrival_ts=now)

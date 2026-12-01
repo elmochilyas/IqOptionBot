@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -52,7 +52,7 @@ from iqoption_research.ml.models.tabular import (
     RandomForestModel,
 )
 from iqoption_research.ml.targets.generator import generate_targets
-from iqoption_research.ml.targets.specs import TargetSpec
+from iqoption_research.ml.targets.specs import TargetSpec, TargetType
 from iqoption_research.models.market import Candle
 from iqoption_research.research.features.scalers import StandardScaler
 
@@ -185,6 +185,8 @@ class WalkForwardEvaluationReport:
         "OFFLINE RESEARCH EVALUATION REPORT. ZERO EXECUTION AUTHORITY. "
         "NO DEMONSTRATED EDGE. MODEL IS FROZEN FOR SHADOW EVALUATION."
     )
+    pooled_roc_auc: float | None = None
+    target_contract: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -235,6 +237,8 @@ class WalkForwardEvaluationReport:
             pooled_brier_score=float(d["pooled_brier_score"]),
             pooled_log_loss=float(d["pooled_log_loss"]),
             pooled_ece=float(d["pooled_ece"]),
+            pooled_roc_auc=d.get("pooled_roc_auc"),
+            target_contract=dict(d.get("target_contract") or {}),
             worst_fold_accuracy=d.get("worst_fold_accuracy"),
             fold_accuracy_std=d.get("fold_accuracy_std"),
             majority_baseline_accuracy_on_mask=d.get("majority_baseline_accuracy_on_mask"),
@@ -508,7 +512,7 @@ def run_walk_forward_evaluation(
             fold_ll = 0.693
 
         # Calibration ECE
-        cal_eval = evaluate_calibration(p_up, y_val, n_bins=10)
+        cal_eval = evaluate_calibration(y_val, p_up, n_bins=10)
         fold_ece = cal_eval.ece
 
         # Hypothetical expectancy at 0.85
@@ -590,11 +594,42 @@ def run_walk_forward_evaluation(
         pooled_ll = 0.693
 
     pooled_cal = (
-        evaluate_calibration(np.array(all_pooled_probs), np.array(all_pooled_targets), n_bins=10)
+        evaluate_calibration(np.array(all_pooled_targets), np.array(all_pooled_probs), n_bins=10)
         if tot_opps > 0
         else None
     )
     pooled_ece = pooled_cal.ece if pooled_cal else 0.0
+
+    # Discrimination: ROC AUC over all valid pooled opportunities (ties excluded
+    # upstream by the target policy). Undefined when only one class is present.
+    pooled_auc: float | None = None
+    if tot_opps > 0 and len(set(np.asarray(all_pooled_targets).tolist())) > 1:
+        try:
+            from sklearn.metrics import roc_auc_score
+
+            pooled_auc = float(
+                roc_auc_score(np.asarray(all_pooled_targets), np.asarray(all_pooled_probs))
+            )
+        except Exception:  # noqa: BLE001
+            pooled_auc = None
+
+    # Canonical research contract declaration (EURUSD_M1_NEXT_BAR_V1) when the
+    # trial is the canonical one-bar close-to-close contract.
+    canonical_contract: dict[str, Any] = {}
+    if (
+        int(target_spec.horizon_bars) == 1
+        and target_spec.target_type == TargetType.DIRECTION_BINARY
+    ):
+        canonical_contract = {
+            "version": "EURUSD_M1_NEXT_BAR_V1",
+            "timeframe": 60,
+            "holding_seconds": 60,
+            "feature_cutoff": "CLOSE_OF_FEATURE_CANDLE_F",
+            "entry_boundary": "F_CLOSE",
+            "target_boundary": "F_PLUS_60_CLOSE",
+            "tie_policy": target_spec.tie_policy.value,
+            "features": list(pipeline.feature_names),
+        }
 
     # Fold variability
     fold_accs = [f.decisive_accuracy for f in fold_results if f.decisive_accuracy is not None]
@@ -755,6 +790,8 @@ def run_walk_forward_evaluation(
         pooled_brier_score=pooled_brier,
         pooled_log_loss=pooled_ll,
         pooled_ece=pooled_ece,
+        pooled_roc_auc=pooled_auc,
+        target_contract=canonical_contract,
         worst_fold_accuracy=worst_fold,
         fold_accuracy_std=fold_std,
         majority_baseline_accuracy_on_mask=maj_acc_on_mask,

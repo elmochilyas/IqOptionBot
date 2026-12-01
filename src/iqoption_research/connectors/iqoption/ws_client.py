@@ -127,6 +127,40 @@ class _PendingRequest:
     parsed_mono_ns: int | None = None
 
 
+@dataclass(slots=True)
+class ReconnectTelemetry:
+    """Cumulative, sanitized reconnect accounting for one read-only client.
+
+    These counters only describe transport recovery. They never authorize
+    orders, change wallet selection, or manufacture market data.
+    """
+
+    requests_total: int = 0
+    noops_total: int = 0
+    attempts_total: int = 0
+    successes_total: int = 0
+    failures_total: int = 0
+    exhaustions_total: int = 0
+    completed_candle_frames: int = 0
+    forming_candle_frames: int = 0
+    last_result: str = "none"
+    last_reason: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "reconnect_requests_total": self.requests_total,
+            "reconnect_noops_total": self.noops_total,
+            "reconnect_attempts_total": self.attempts_total,
+            "reconnect_successes_total": self.successes_total,
+            "reconnect_failures_total": self.failures_total,
+            "reconnect_exhaustions_total": self.exhaustions_total,
+            "completed_candle_frames": self.completed_candle_frames,
+            "forming_candle_frames": self.forming_candle_frames,
+            "last_reconnect_result": self.last_result,
+            "last_reconnect_reason": self.last_reason,
+        }
+
+
 class IQOptionWebSocketClient:
     """Low-level, read-only IQ Option WebSocket manager."""
 
@@ -140,6 +174,7 @@ class IQOptionWebSocketClient:
         monitor: ConnectionMonitor | None = None,
         diagnostics: ProtocolDiagnostics | None = None,
         timing_recorder: Any | None = None,
+        reconnect_telemetry: ReconnectTelemetry | None = None,
     ) -> None:
         validate_wss_endpoint(wss_url)
         if not ssid:
@@ -151,6 +186,9 @@ class IQOptionWebSocketClient:
         self._monitor = monitor
         self._diagnostics = diagnostics or ProtocolDiagnostics(enabled=self._config.diagnostics)
         self._timing_recorder = timing_recorder
+        # Shared with the high-level facade so telemetry survives transport
+        # replacement during reconnect.
+        self.reconnect_telemetry = reconnect_telemetry or ReconnectTelemetry()
 
         self._ws: ClientConnection | None = None
         self._receive_task: asyncio.Task[None] | None = None
@@ -1176,7 +1214,23 @@ class IQOptionWebSocketClient:
                 except (ValueError, TypeError):
                     active_id, size = 0, 0
                 if active_id > 0 and size > 0:
-                    self.reset_reconnect_attempts()
+                    # Only a broker frame whose candle window has closed may
+                    # replenish transport recovery budget. Forming updates are
+                    # expected and frequent; treating them as recovery evidence
+                    # would make the bounded policy effectively unbounded.
+                    completed = False
+                    server_time_ns = self._server_time_ns
+                    if server_time_ns is not None:
+                        try:
+                            to_ns = _to_epoch_ns(payload.get("to"))
+                            completed = to_ns is not None and to_ns <= server_time_ns
+                        except (TypeError, ValueError):
+                            completed = False
+                    if completed:
+                        self.reconnect_telemetry.completed_candle_frames += 1
+                        self.reset_reconnect_attempts()
+                    else:
+                        self.reconnect_telemetry.forming_candle_frames += 1
                     queue = self._subscriptions.get((MSG_CANDLE_GENERATED, active_id, size))
                     if queue is not None:
                         try:
@@ -1377,6 +1431,22 @@ class IQOptionWebSocketClient:
             replace(b, is_active=b.id == self._active_balance_id) for b in self._balances
         ]
 
+    async def request_reconnect(self, reason: DisconnectReason = DisconnectReason.TIMEOUT) -> bool:
+        """Request the existing bounded reconnect policy from an authorized caller.
+
+        Returns ``True`` only when a reconnect cycle was actually started. This
+        is transport recovery only. It never writes orders, switches wallets,
+        or fabricates market data.
+        """
+        tel = self.reconnect_telemetry
+        tel.requests_total += 1
+        tel.last_reason = reason.value
+        if self._closed or self._state in {ConnectionState.RECONNECTING, ConnectionState.FAILED}:
+            tel.noops_total += 1
+            tel.last_result = "noop"
+            return False
+        return await self._handle_disconnect(reason)
+
     def reset_reconnect_attempts(self) -> None:
         """Reset reconnect attempts counter only upon verified live data reception."""
         if self._reconnect_attempts > 0:
@@ -1437,18 +1507,26 @@ class IQOptionWebSocketClient:
                 self.errors += 1
                 logger.warning("Heartbeat error: %s", type(exc).__name__)
 
-    async def _handle_disconnect(self, reason: DisconnectReason) -> None:
+    async def _handle_disconnect(self, reason: DisconnectReason) -> bool:
+        """Run bounded reconnect, returning whether this call started a cycle."""
+        tel = self.reconnect_telemetry
+        tel.last_reason = reason.value
         if self._closed:
-            return
+            tel.noops_total += 1
+            tel.last_result = "noop"
+            return False
 
         async with self._state_lock:
             if self._closed or self._state == ConnectionState.RECONNECTING:
+                tel.noops_total += 1
+                tel.last_result = "noop"
                 logger.info(
                     "Connection already reconnecting or closed; ignoring duplicate disconnect (%s)",
                     reason.value,
                 )
-                return
+                return False
             self._state = ConnectionState.RECONNECTING
+            tel.last_result = "reconnecting"
 
         async with self._reconnect_lock:
             self._fail_reason = reason
@@ -1463,6 +1541,7 @@ class IQOptionWebSocketClient:
                 self._reconnect_attempts < self._config.max_reconnect_attempts and not self._closed
             ):
                 self._reconnect_attempts += 1
+                tel.attempts_total += 1
                 delay = compute_backoff(
                     self._reconnect_attempts,
                     base_delay=self._config.reconnect_base_delay,
@@ -1477,12 +1556,17 @@ class IQOptionWebSocketClient:
                 )
                 await asyncio.sleep(delay)
                 if self._closed:
-                    return
+                    tel.last_result = "noop"
+                    return False
                 try:
                     await self._connect_and_authenticate()
+                    tel.successes_total += 1
+                    tel.last_result = "success"
                     logger.info("Reconnection successful")
-                    return
+                    return True
                 except Exception as exc:  # noqa: BLE001 - retry boundary
+                    tel.failures_total += 1
+                    tel.last_result = "retrying"
                     logger.warning(
                         "Reconnect attempt %d failed: %s",
                         self._reconnect_attempts,
@@ -1490,6 +1574,9 @@ class IQOptionWebSocketClient:
                     )
 
             self._fail_reason = DisconnectReason.RECONNECT_EXHAUSTED
+            tel.exhaustions_total += 1
+            tel.last_result = "exhausted"
+            tel.last_reason = DisconnectReason.RECONNECT_EXHAUSTED.value
             self._closed = True
             async with self._state_lock:
                 self._state = ConnectionState.FAILED

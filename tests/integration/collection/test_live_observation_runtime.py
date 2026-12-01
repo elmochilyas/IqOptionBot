@@ -408,6 +408,11 @@ async def test_reconnect_exhaustion_halts_into_failed():
 
     assert ws_client.state == ConnectionState.FAILED
     assert ws_client.fail_reason == DisconnectReason.RECONNECT_EXHAUSTED
+    telemetry = ws_client.reconnect_telemetry.as_dict()
+    assert telemetry["reconnect_attempts_total"] == 2
+    assert telemetry["reconnect_exhaustions_total"] == 1
+    assert telemetry["last_reconnect_result"] == "exhausted"
+    assert telemetry["last_reconnect_reason"] == DisconnectReason.RECONNECT_EXHAUSTED.value
 
     # Queue must have received ReconnectExhaustedError to unblock any waiting task
     item = queue.get_nowait()
@@ -695,7 +700,7 @@ async def test_telemetry_candle_classification_and_inference_invariants(
 
 
 @pytest.mark.asyncio
-async def test_telemetry_liveness_and_last_message_persistence_across_close():
+async def test_telemetry_liveness_and_last_message_persistence_across_close(tmp_path: Path):
     """Verify Last Received Message reflects broker traffic and persists across socket closure."""
     now_s = int(time.time())
     candle_frame = make_candle_frame(active_id=1, size=60, to_ts=now_s)
@@ -732,6 +737,7 @@ async def test_telemetry_liveness_and_last_message_persistence_across_close():
         config=cfg,
         auth_manager=auth_manager,
         client=client,
+        sessions_dir=tmp_path / "sessions",
     )
 
     snapshot = await runtime.run()
@@ -1030,3 +1036,100 @@ async def test_runtime_active_real_account_practice_verification_failure_telemet
     assert snapshot.accepted_candles_count == 0
     assert snapshot.paper_trades_count == 0
     assert snapshot.settled_trades_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Test 16: Cumulative reconnect accounting and completed-frame-only recovery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_forming_frames_never_replenish_reconnect_budget() -> None:
+    """Forming updates are counted but only completed broker candles restore budget."""
+    now_s = int(time.time())
+    sockets: list[MockWebSocketConnection] = []
+
+    async def factory() -> MockWebSocketConnection:
+        sock = MockWebSocketConnection(
+            make_handshake_messages(server_time_s=now_s + 10 * len(sockets))
+        )
+        sockets.append(sock)
+        return sock
+
+    client = AsyncIQOption(
+        ssid="test_ssid",
+        offline=False,
+        config=ConnectionConfig(
+            connect_timeout=0.5,
+            auth_timeout=0.5,
+            request_timeout=0.2,
+            max_reconnect_attempts=3,
+            reconnect_base_delay=0.01,
+            reconnect_max_delay=0.02,
+            reconnect_jitter=0.0,
+        ),
+        connect_factory=factory,
+    )
+    await client.connect()
+    assert client.ws is not None
+
+    # One authorized recovery cycle really runs and consumes one bounded attempt.
+    assert await client.request_reconnect(DisconnectReason.TIMEOUT) is True
+    assert client.reconnect_attempts == 1
+    first_tel = client.reconnect_telemetry
+    assert first_tel["reconnect_requests_total"] == 1
+    assert first_tel["reconnect_successes_total"] == 1
+    assert first_tel["last_reconnect_result"] == "success"
+    assert first_tel["last_reconnect_reason"] == DisconnectReason.TIMEOUT.value
+
+    active_sock = sockets[-1]
+    queue = client.ws.subscribe_candles(active_id=1, size=60)
+
+    # Continuing forming updates must not reset the single consumed opportunity.
+    for index in range(3):
+        active_sock.push_message(
+            make_candle_frame(
+                to_ts=now_s + 300 + index,
+                from_ts=now_s + 240 + index,
+                close_price=1.0855 + index,
+            )
+        )
+    for _ in range(3):
+        item = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert isinstance(item, dict)
+    forming_tel = client.reconnect_telemetry
+    assert forming_tel["forming_candle_frames"] == 3
+    assert forming_tel["completed_candle_frames"] == 0
+    assert client.reconnect_attempts == 1
+
+    # A genuinely completed frame (to <= server time) is the only authorized reset.
+    active_sock.push_message(
+        make_candle_frame(
+            to_ts=now_s + 5,
+            from_ts=now_s - 55,
+            close_price=1.0860,
+        )
+    )
+    completed_item = await asyncio.wait_for(queue.get(), timeout=1.0)
+    assert isinstance(completed_item, dict)
+    final_tel = client.reconnect_telemetry
+    assert final_tel["completed_candle_frames"] == 1
+    assert final_tel["forming_candle_frames"] == 3
+    assert client.reconnect_attempts == 0
+
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_noop_is_counted_without_claiming_recovery() -> None:
+    """A no-op request must be reported as such and must not fabricate a cycle."""
+    client = AsyncIQOption(ssid="offline-noop", offline=True)
+
+    assert await client.request_reconnect(DisconnectReason.TIMEOUT) is False
+    assert client.reconnect_requests_total == 1
+    assert client.reconnect_noops_total == 1
+    assert client.last_reconnect_result == "noop"
+    assert client.last_reconnect_reason == DisconnectReason.TIMEOUT.value
+    telemetry = client.reconnect_telemetry
+    assert telemetry["reconnect_attempts_total"] == 0
+    assert telemetry["reconnect_successes_total"] == 0

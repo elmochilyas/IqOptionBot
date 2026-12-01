@@ -32,7 +32,9 @@ class RuntimeSecurityConfig:
     base_backoff_seconds: float = 1.0
     max_backoff_seconds: float = 30.0
 
-    # Whether session requires explicit PRACTICE verification before read-only operations
+    # Default policy requires verified PRACTICE authority before broker access.
+    # Explicitly authorized read-only observation may opt out; wallet conflict evidence
+    # remains recorded and genuine broker execution remains blocked.
     require_practice_verification: bool = True
 
     # Automatic reauthentication policy:

@@ -52,6 +52,12 @@ dev = [
     "ruff>=0.5,<1.0",
     "mypy>=1.11,<2.0",
 ]
+desktop-observation = [
+    "opencv-python>=4.10,<6.0; sys_platform == 'win32'",
+    "pillow>=10.0,<15.0; sys_platform == 'win32'",
+    "windows-capture>=2.0.1,<3.0; sys_platform == 'win32'",
+    "winsdk>=1.0.0b10,<2.0; sys_platform == 'win32'",
+]
 
 [project.scripts]
 iqresearch = "iqoption_research.cli.main:main"
@@ -64,6 +70,9 @@ Documentation = "https://github.com/your-org/iqoption-research/tree/main/docs"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["iqoption_research*"]
+
+[tool.setuptools.package-data]
+"iqoption_research.desktop_observation" = ["calibration.json"]
 
 [tool.ruff]
 line-length = 100
@@ -162,6 +171,14 @@ module = [
     "catboost.*",
     "pyarrow.*",
     "pyarrow",
+    "cv2",
+    "cv2.*",
+    "windows_capture.*",
+    "windows_capture",
+    "winsdk.*",
+    "winsdk",
+    "PIL.*",
+    "PIL",
 ]
 ignore_missing_imports = true
 

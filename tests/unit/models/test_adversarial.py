@@ -32,11 +32,12 @@ from iqoption_research.ml.calibration.metrics import (
 class TestAdversarialDistortionsAndMonotonicity:
     """Stress tests calibrators under adversarially corrupted and distorted regimes."""
 
-    def test_reverse_ordered_probabilities_platt_enforces_positive_slope(self) -> None:
+    def test_reverse_ordered_probabilities_platt_enforces_non_negative_slope(self) -> None:
         """Adversarial reverse ordering: raw model is inversely correlated with truth.
 
-        Platt scaling must enforce slope A >= 1e-6 > 0, preventing probability inversion
-        and preserving ranking monotonicity.
+        Constrained Platt fitting (version 2.0) must never invert ranking. When the
+        optimum is a zero slope, the artifact is flagged degenerate instead of
+        being misrepresented as informative confidence.
         """
         # Worst-case: high predicted probability when y=0, low when y=1
         p_rev = np.array([0.95, 0.85, 0.75, 0.30, 0.20, 0.10])
@@ -44,8 +45,10 @@ class TestAdversarialDistortionsAndMonotonicity:
 
         cal = ProbabilityCalibrator(method="sigmoid").fit(p_rev, y_rev)
 
-        assert cal.slope_ > 0.0
-        assert cal.slope_ >= 1e-6
+        assert cal.slope_ >= 0.0
+        assert cal.fit_version == "2.0"
+        if cal.slope_ <= 1e-6:
+            assert cal.degeneracy_reason == "DEGENERATE_CALIBRATION"
 
         # Calibrated output on an ascending evaluation grid must be non-decreasing
         eval_grid = np.linspace(0.01, 0.99, 200)

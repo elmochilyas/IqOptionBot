@@ -66,3 +66,6 @@ data/bot_sessions/*
 .idea/
 .DS_Store
 Thumbs.db
+.serena/
+diag_snapshot.json
+docs/screenshots/

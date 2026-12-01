@@ -47,6 +47,7 @@ from iqoption_research.connectors.iqoption.ws_client import (
     DEFAULT_WSS_URL,
     ConnectFactory,
     IQOptionWebSocketClient,
+    ReconnectTelemetry,
 )
 from iqoption_research.market_data.candles import normalize_candle, normalize_candles
 from iqoption_research.market_data.fetch import CandleFetchResult, summarize_candle_response
@@ -156,6 +157,8 @@ class AsyncIQOption:
         self._started_at = time.monotonic()
         self._closed = False
         self._last_message_at: float | None = None
+        # Cumulative across transport replacements for this client instance.
+        self._reconnect_telemetry = ReconnectTelemetry()
         self._malformed_stream_counts: dict[int, int] = {}
         self._last_malformed_stream_reason: dict[int, str] = {}
 
@@ -199,6 +202,35 @@ class AsyncIQOption:
     @property
     def reconnect_attempts(self) -> int:
         return self._ws.reconnect_attempts if self._ws is not None else 0
+
+    @property
+    def reconnect_requests_total(self) -> int:
+        return self._reconnect_telemetry.requests_total
+
+    @property
+    def reconnect_noops_total(self) -> int:
+        return self._reconnect_telemetry.noops_total
+
+    @property
+    def reconnect_attempts_total(self) -> int:
+        return self._reconnect_telemetry.attempts_total
+
+    @property
+    def reconnect_exhaustions_total(self) -> int:
+        return self._reconnect_telemetry.exhaustions_total
+
+    @property
+    def last_reconnect_result(self) -> str:
+        return self._reconnect_telemetry.last_result
+
+    @property
+    def last_reconnect_reason(self) -> str | None:
+        return self._reconnect_telemetry.last_reason
+
+    @property
+    def reconnect_telemetry(self) -> dict[str, Any]:
+        """Sanitized cumulative reconnect and completed-frame accounting."""
+        return self._reconnect_telemetry.as_dict()
 
     @property
     def last_message_at(self) -> float | None:
@@ -325,6 +357,7 @@ class AsyncIQOption:
             monitor=self.monitor,
             diagnostics=self._diagnostics,
             timing_recorder=self._timing_recorder,
+            reconnect_telemetry=self._reconnect_telemetry,
         )
         self._ws = ws
 
@@ -363,6 +396,33 @@ class AsyncIQOption:
                     f"(profile={'present' if ws.profile else 'missing'}, "
                     f"balances={len(ws.balances)}). Connection state is AUTHENTICATED (not READY)."
                 )
+
+    async def request_reconnect(self, reason: DisconnectReason = DisconnectReason.TIMEOUT) -> bool:
+        """Reuse the transport's bounded reconnect policy for stale-feed recovery.
+
+        A ``False`` return is an accurately recorded no-op, never a claim that
+        recovery succeeded. No wallet, order, or account evidence is touched.
+        """
+        tel = self._reconnect_telemetry
+        ws = self._ws
+        if (
+            ws is None
+            or ws.is_closed
+            or ws.state
+            in {
+                ConnectionState.RECONNECTING,
+                ConnectionState.FAILED,
+            }
+        ):
+            # The transport increments ``requests_total`` for every real cycle it
+            # starts. The facade must count only the no-ops it handles itself so
+            # one operator request is never recorded twice.
+            tel.requests_total += 1
+            tel.noops_total += 1
+            tel.last_result = "noop"
+            tel.last_reason = reason.value
+            return False
+        return await ws.request_reconnect(reason)
 
     async def close(self, reason: DisconnectReason = DisconnectReason.USER_REQUESTED) -> None:
         """Gracefully close the socket and best-effort revoke the session."""
@@ -715,6 +775,7 @@ class AsyncIQOption:
             "practice_verified": bool(ws and ws.is_practice_verified),
             "trade_permission": "NEVER (Strictly Read-Only Research Architecture)",
             "reconnect_attempts": ws.reconnect_attempts if ws else 0,
+            **self._reconnect_telemetry.as_dict(),
             "messages_received": ws.messages_rx if ws else health.messages_received,
             "messages_sent": ws.messages_tx if ws else health.messages_sent,
             "errors": health.errors,

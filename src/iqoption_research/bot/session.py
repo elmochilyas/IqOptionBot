@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Any, Final
 
 from iqoption_research.bot.journal import PredictionJournal
+from iqoption_research.bot.persistence import (
+    atomic_write_json,
+    write_latest_session,
+)
 from iqoption_research.execution.models import PaperOrder
 from iqoption_research.inference.pipeline import InferenceResult
 
@@ -71,6 +75,7 @@ class TradingSession:
         sessions_path = (
             Path(sessions_dir) if sessions_dir is not None else Path("data/bot_sessions")
         )
+        self.sessions_dir = sessions_path
         journal_file = (
             Path(journal_path)
             if journal_path is not None
@@ -186,11 +191,23 @@ class TradingSession:
         }
 
     def save_to_disk(self, file_path: Path | str | None = None) -> Path:
-        """Persist session state to a JSON file."""
-        target = Path(file_path) if file_path is not None else DEFAULT_SESSION_FILE
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.to_dict(), indent=2)
-        target.write_text(payload, encoding="utf-8")
+        """Persist session state atomically, without regressing global pointers."""
+        explicit_path = file_path is not None
+        target = (
+            Path(file_path)
+            if file_path is not None
+            else self.sessions_dir / DEFAULT_SESSION_FILE.name
+        )
+        payload = self.to_dict()
+        if explicit_path:
+            atomic_write_json(target, payload)
+        else:
+            write_latest_session(
+                self.sessions_dir,
+                payload,
+                session_id=self.session_id,
+                started_at_ts=self.started_at_ts,
+            )
         try:
             self.journal.save_jsonl()
         except OSError as exc:

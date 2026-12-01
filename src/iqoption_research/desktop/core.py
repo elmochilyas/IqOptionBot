@@ -65,8 +65,17 @@ def slots(study: PilotStudySpecification, now: datetime, days: int = 8) -> list[
     return sorted((s for s in result if s.end > now and s.end > registered), key=lambda s: s.start)
 
 
-def require_slot(study_path: Path, *, duration: int = 300, now: datetime | None = None) -> Slot:
-    study = load_and_verify_study_specification(study_path)
+def require_slot(
+    study_path: Path,
+    *,
+    duration: int = 300,
+    now: datetime | None = None,
+    study: PilotStudySpecification | None = None,
+) -> Slot:
+    # Callers that already hold a verified snapshot study can reuse it instead
+    # of re-reading and re-verifying the specification on every UI tick.
+    if study is None:
+        study = load_and_verify_study_specification(study_path)
     current = now or datetime.now(UTC)
     if not is_forex_regular_market_open(current):
         raise ValueError("Regular EURUSD market is closed; OTC substitution is forbidden")

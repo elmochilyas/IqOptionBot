@@ -54,6 +54,7 @@ from iqoption_research.ml.preflight import (
 from iqoption_research.models.market import Candle
 from iqoption_research.research.dataset_manager import (
     ResearchDatasetManager,
+    gap_aware_development_eligible,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,19 @@ RECEIPT_COMMITTED: Final[str] = "COMMITTED"
 PROVENANCE_AUTHENTIC: Final[str] = "AUTHENTIC_BROKER_COLLECTION"
 PROVENANCE_SYNTHETIC: Final[str] = "SYNTHETIC_TEST_FIXTURE"
 PROVENANCE_LEGACY_UNSPECIFIED: Final[str] = "LEGACY_PROVENANCE_UNSPECIFIED"
+
+# A broker page can jump across a scheduled closure (the requested ``to`` sits
+# immediately after the reopen, so the response's oldest candle belongs to the
+# previous session). The bars between that oldest candle and the request
+# boundary must never be skipped silently: they are re-probed one by one with a
+# deliberately tiny request window so the broker cannot clamp past them.
+MAX_GAP_PROBES_PER_PAGE: Final[int] = 8
+MAX_PROBES_PER_OPEN_BAR: Final[int] = 2
+
+COVERAGE_CLASSIFIED_COMPLETE: Final[str] = "COMPLETE_VERIFIED_COVERAGE"
+COVERAGE_CLASSIFIED_INTEGRITY: Final[str] = "CRYPTOGRAPHIC_INTEGRITY_FAILURE"
+COVERAGE_CLASSIFIED_UNEXPLAINED: Final[str] = "INCOMPLETE_MARKET_COVERAGE"
+COVERAGE_CLASSIFIED_UNAVAILABLE: Final[str] = "CONFIRMED_SOURCE_UNAVAILABILITY"
 
 # Process-local ownership prevents two workers in the same interpreter from
 # racing through a stale lock file. The file lock remains authoritative across
@@ -360,6 +374,13 @@ class CollectionProgress:
     cancellation_requested: bool = False
     failure_reason: str | None = None
     receipt_count: int = 0
+    completed_intervals_count: int = 0
+    unresolved_open_bars: int = 0
+    confirmed_unavailable_open_bars: int = 0
+    coverage_classification: str | None = None
+    collection_cursor_utc: str | None = None
+    attempt_percent_complete: float = 0.0
+    verified_interval_percent: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -408,6 +429,14 @@ class CollectionCheckpoint:
     account_id: str | None = None
     account_label: str | None = None
     is_synthetic: bool = False
+    # Open bars the broker confirmed it does not supply. They are preserved
+    # explicitly, never interpolated, never treated as a scheduled closure, and
+    # never counted as verified coverage.
+    confirmed_unavailable_bars: list[dict[str, Any]] = field(default_factory=list)
+    latest_collected_ts: int = 0
+    last_receipt_sha256: str | None = None
+    expected_open_bars: int = 0
+    attempted_intervals_count: int = 0
 
     def save(self, filepath: Path) -> None:
         _atomic_write_json(filepath, asdict(self))
@@ -421,6 +450,11 @@ class CollectionCheckpoint:
         data.setdefault("account_id", None)
         data.setdefault("account_label", None)
         data.setdefault("is_synthetic", False)
+        data.setdefault("confirmed_unavailable_bars", [])
+        data.setdefault("latest_collected_ts", 0)
+        data.setdefault("last_receipt_sha256", None)
+        data.setdefault("attempted_intervals_count", data.get("current_interval_index", 0))
+        data.setdefault("expected_open_bars", 0)
         if data.get("status") == "COMPLETED":
             data["status"] = CollectionStatus.COMPLETED_VERIFIED.value
         return cls(**data)
@@ -477,14 +511,95 @@ class HistoricalCollectionCoordinator:
         self.receipts_dir.mkdir(parents=True, exist_ok=True)
         self._job_lock_tokens: dict[str, str] = {}
 
+    @staticmethod
+    def confirmed_unavailable_map(ckpt: CollectionCheckpoint) -> dict[int, dict[str, Any]]:
+        """Index explicitly recorded source-unavailable open bars by timestamp."""
+        out: dict[int, dict[str, Any]] = {}
+        for entry in ckpt.confirmed_unavailable_bars:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                out[int(entry["bar_ts"])] = entry
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+
+    @staticmethod
+    def expected_open_bar_count(
+        symbol: str,
+        intervals: Sequence[dict[str, Any]],
+        timeframe_seconds: int,
+    ) -> int:
+        """Count the market-open bars a job is expected to cover.
+
+        Progress is measured against verified coverage of these bars, never
+        against pagination attempt progress.
+        """
+        schedule = get_market_schedule(symbol)
+        expected = 0
+        for interval in intervals:
+            cursor = int(interval["from_ts"])
+            to_ts = int(interval["to_ts"])
+            while cursor < to_ts:
+                if (not schedule.is_schedule_verified) or schedule.is_market_open(
+                    datetime.fromtimestamp(cursor, UTC)
+                ):
+                    expected += 1
+                cursor += timeframe_seconds
+        return expected
+
+    def _coverage_metrics(self, ckpt: CollectionCheckpoint) -> tuple[int, int, int, float]:
+        """Return (expected, confirmed_unavailable, unresolved, percent_complete)."""
+        expected = ckpt.expected_open_bars
+        if expected is None or expected <= 0:
+            expected = self.expected_open_bar_count(
+                ckpt.symbol, ckpt.missing_intervals, ckpt.timeframe_seconds
+            )
+        confirmed = self.confirmed_unavailable_map(ckpt)
+        schedule = get_market_schedule(ckpt.symbol)
+        intervals = [(int(iv["from_ts"]), int(iv["to_ts"])) for iv in ckpt.missing_intervals]
+        confirmed_open = 0
+        for bar_ts in confirmed:
+            if not any(start <= bar_ts < end for start, end in intervals):
+                continue
+            if (not schedule.is_schedule_verified) or schedule.is_market_open(
+                datetime.fromtimestamp(bar_ts, UTC)
+            ):
+                confirmed_open += 1
+        covered = min(ckpt.total_candles_collected, expected)
+        unresolved = max(0, expected - covered - confirmed_open)
+        total_intervals = len(ckpt.missing_intervals)
+        if expected > 0:
+            percent = min(100.0, round(covered / expected * 100.0, 2))
+        else:
+            percent = (
+                round(len(ckpt.completed_interval_indices) / total_intervals * 100.0, 2)
+                if total_intervals
+                else 100.0
+            )
+        return expected, confirmed_open, unresolved, percent
+
+    @staticmethod
+    def _open_bars_in(symbol: str, from_ts: int, to_ts: int, timeframe_seconds: int) -> list[int]:
+        """Return the market-open bar timestamps in the half-open window."""
+        schedule = get_market_schedule(symbol)
+        bars: list[int] = []
+        cursor = from_ts
+        while cursor < to_ts:
+            if (not schedule.is_schedule_verified) or schedule.is_market_open(
+                datetime.fromtimestamp(cursor, UTC)
+            ):
+                bars.append(cursor)
+            cursor += timeframe_seconds
+        return bars
+
     def _build_progress(self, ckpt: CollectionCheckpoint) -> CollectionProgress:
         tot_intervals = len(ckpt.missing_intervals)
-        pct = (
-            (len(ckpt.completed_interval_indices) / tot_intervals * 100.0)
-            if tot_intervals > 0
-            else 100.0
-        )
+        expected, confirmed_open, unresolved, pct = self._coverage_metrics(ckpt)
         status_enum = CollectionStatus.from_string(ckpt.status)
+        last_ts = ckpt.latest_collected_ts or (
+            ckpt.last_cursor_ts if ckpt.last_cursor_ts > 0 else 0
+        )
         return CollectionProgress(
             job_id=ckpt.job_id,
             symbol=ckpt.symbol,
@@ -501,15 +616,81 @@ class HistoricalCollectionCoordinator:
             conflicts_quarantined=ckpt.conflicts_count,
             quality_failures=0,
             last_collected_utc=(
-                datetime.fromtimestamp(ckpt.last_cursor_ts, UTC).isoformat()
-                if ckpt.last_cursor_ts > 0
-                else None
+                datetime.fromtimestamp(last_ts, UTC).isoformat() if last_ts > 0 else None
             ),
-            last_receipt_sha256=None,
-            percent_complete=round(pct, 2),
+            last_receipt_sha256=ckpt.last_receipt_sha256,
+            percent_complete=pct,
             failure_reason=ckpt.failure_reason,
             receipt_count=len(ckpt.receipt_ids),
+            completed_intervals_count=len(ckpt.completed_interval_indices),
+            unresolved_open_bars=unresolved,
+            confirmed_unavailable_open_bars=confirmed_open,
+            coverage_classification=self.classify_coverage(
+                expected=expected, unresolved=unresolved, confirmed_open=confirmed_open
+            ),
+            collection_cursor_utc=(
+                datetime.fromtimestamp(ckpt.last_cursor_ts, UTC).isoformat()
+                if ckpt.last_cursor_ts
+                else None
+            ),
+            attempt_percent_complete=(
+                100.0
+                * max(ckpt.attempted_intervals_count, ckpt.current_interval_index)
+                / tot_intervals
+                if tot_intervals
+                else 100.0
+            ),
+            verified_interval_percent=(
+                100.0 * len(ckpt.completed_interval_indices) / tot_intervals
+                if tot_intervals
+                else 100.0
+            ),
         )
+
+    @staticmethod
+    def _coverage_explanation(coverage_gaps: Sequence[dict[str, Any]], confirmed_open: int) -> str:
+        """Human-readable, non-empty explanation of any coverage shortfall."""
+        parts: list[str] = []
+        unexplained = sum(int(gap.get("unexplained_open_bars", 0)) for gap in coverage_gaps)
+        if unexplained:
+            first = next(
+                (
+                    str(gap.get("first_missing_utc") or "")
+                    for gap in coverage_gaps
+                    if int(gap.get("unexplained_open_bars", 0))
+                ),
+                "",
+            )
+            parts.append(
+                f"{unexplained} market-open bar(s) remain uncollected"
+                + (f" (first {first})" if first else "")
+            )
+        if confirmed_open:
+            bars = sorted({
+                int(rng["from_ts"])
+                for gap in coverage_gaps
+                for rng in gap.get("confirmed_source_gaps", [])
+            })
+            sample = ", ".join(datetime.fromtimestamp(bar, UTC).isoformat() for bar in bars[:5])
+            parts.append(
+                f"broker supplied no candle for {confirmed_open} market-open bar(s)"
+                + (f": {sample}" if sample else "")
+            )
+        return "; ".join(parts)
+
+    @staticmethod
+    def classify_coverage(
+        *,
+        expected: int,
+        unresolved: int,
+        confirmed_open: int,
+    ) -> str:
+        """Classify coverage without conflating cryptography and market coverage."""
+        if unresolved == 0 and confirmed_open == 0 and expected > 0:
+            return COVERAGE_CLASSIFIED_COMPLETE
+        if unresolved == 0 and confirmed_open > 0:
+            return COVERAGE_CLASSIFIED_UNAVAILABLE
+        return COVERAGE_CLASSIFIED_UNEXPLAINED
 
     def _receipt_path_hashes_for_job(
         self,
@@ -1441,6 +1622,8 @@ class HistoricalCollectionCoordinator:
             reconstructed_completed: list[int] = []
             coverage_gaps: list[dict[str, Any]] = []
             first_missing_by_interval: dict[int, int] = {}
+            confirmed_unavailable = self.confirmed_unavailable_map(ckpt)
+            confirmed_open_bars_total = 0
 
             for idx, interval in enumerate(ckpt.missing_intervals):
                 if _is_cancelled():
@@ -1451,22 +1634,36 @@ class HistoricalCollectionCoordinator:
                 uncovered_open_bars = 0
                 first_uncovered: int | None = None
                 missing_ranges: list[dict[str, int]] = []
+                confirmed_ranges: list[dict[str, int]] = []
+                confirmed_open_bars = 0
                 cursor = interval_from
                 while cursor < interval_to:
                     if cursor not in verified_timestamps:
                         dt = datetime.fromtimestamp(cursor, UTC)
                         if (not schedule.is_schedule_verified) or schedule.is_market_open(dt):
-                            if missing_ranges and missing_ranges[-1]["to_ts"] == cursor:
-                                missing_ranges[-1]["to_ts"] = cursor + ckpt.timeframe_seconds
+                            bucket = (
+                                confirmed_ranges
+                                if cursor in confirmed_unavailable
+                                else missing_ranges
+                            )
+                            if bucket and bucket[-1]["to_ts"] == cursor:
+                                bucket[-1]["to_ts"] = cursor + ckpt.timeframe_seconds
                             else:
-                                missing_ranges.append({
+                                bucket.append({
                                     "from_ts": cursor,
                                     "to_ts": cursor + ckpt.timeframe_seconds,
                                 })
                             uncovered_open_bars += 1
-                            if first_uncovered is None:
+                            if cursor in confirmed_unavailable:
+                                confirmed_open_bars += 1
+                            elif first_uncovered is None:
                                 first_uncovered = cursor
                     cursor += ckpt.timeframe_seconds
+                confirmed_open_bars_total += confirmed_open_bars
+                # An interval is operationally resolved once every open bar is
+                # either verified or explicitly confirmed unavailable. Explicit
+                # source unavailability is never counted as verified coverage:
+                # `verified` below still requires zero confirmed-unavailable bars.
                 if uncovered_open_bars == 0:
                     reconstructed_completed.append(idx)
                 else:
@@ -1477,7 +1674,10 @@ class HistoricalCollectionCoordinator:
                         "from_utc": interval.get("from_utc"),
                         "to_utc": interval.get("to_utc"),
                         "uncovered_open_bars": uncovered_open_bars,
+                        "unexplained_open_bars": uncovered_open_bars - confirmed_open_bars,
+                        "confirmed_unavailable_open_bars": confirmed_open_bars,
                         "unexplained_source_gaps": missing_ranges,
+                        "confirmed_source_gaps": confirmed_ranges,
                         "first_missing_utc": (
                             datetime.fromtimestamp(first_uncovered, UTC).isoformat()
                             if first_uncovered is not None
@@ -1489,6 +1689,7 @@ class HistoricalCollectionCoordinator:
             verified = (
                 not errors
                 and coverage_complete
+                and confirmed_open_bars_total == 0
                 and bool(valid_receipt_ids)
                 and bool(verified_timestamps)
             )
@@ -1532,11 +1733,41 @@ class HistoricalCollectionCoordinator:
                 "provenance_status": sorted(provenance_statuses),
                 "receipt_candles_sum": receipt_candles_sum,
                 "unique_verified_candles": len(verified_timestamps),
+                "latest_verified_utc": (
+                    datetime.fromtimestamp(max(verified_timestamps), UTC).isoformat()
+                    if verified_timestamps
+                    else None
+                ),
+                "integrity_verified": not errors and bool(valid_receipt_ids),
+                "dataset_eligible": verified,
                 "verified_timestamps": sorted(verified_timestamps),
                 "verified_parquet_paths": sorted(verified_parquet_paths),
                 "verified_parquet_hashes": sorted(verified_parquet_hashes),
                 "coverage_gaps_count": len(coverage_gaps),
                 "coverage_gaps": coverage_gaps,
+                "coverage_resolved": coverage_complete,
+                "uncovered_open_bars": sum(
+                    int(gap["uncovered_open_bars"]) for gap in coverage_gaps
+                ),
+                "unexplained_open_bars": sum(
+                    int(gap["unexplained_open_bars"]) for gap in coverage_gaps
+                ),
+                "confirmed_unavailable_open_bars": confirmed_open_bars_total,
+                "confirmed_unavailable_bars": sorted(
+                    confirmed_unavailable.values(), key=lambda e: int(e["bar_ts"])
+                ),
+                "coverage_classification": self._integrity_failure_class(errors)
+                if errors
+                else self.classify_coverage(
+                    expected=self.expected_open_bar_count(
+                        ckpt.symbol, ckpt.missing_intervals, ckpt.timeframe_seconds
+                    ),
+                    unresolved=sum(int(gap["unexplained_open_bars"]) for gap in coverage_gaps),
+                    confirmed_open=confirmed_open_bars_total,
+                ),
+                "coverage_explanation": self._coverage_explanation(
+                    coverage_gaps, confirmed_open_bars_total
+                ),
                 "errors": errors,
             }
             return self._mint_integrity_report(report, ckpt, binding_paths)
@@ -1552,6 +1783,18 @@ class HistoricalCollectionCoordinator:
         ]
         ckpt.receipt_ids = valid_ids
         ckpt.total_candles_collected = int(integrity.get("unique_verified_candles", 0))
+        ckpt.latest_collected_ts = max(integrity.get("verified_timestamps", []), default=0)
+        if valid_ids:
+            latest_receipt = max(
+                (self.receipts_dir / f"{rid}.json" for rid in valid_ids),
+                key=lambda path: (
+                    json.loads(path.read_text(encoding="utf-8")).get("created_at_utc", ""),
+                    path.name,
+                ),
+            )
+            ckpt.last_receipt_sha256 = hashlib.sha256(latest_receipt.read_bytes()).hexdigest()
+        if not integrity.get("verified", False):
+            ckpt.status, ckpt.failure_reason = self._classify_failure(integrity)
         completed_indices = list(integrity.get("reconstructed_completed_indices", []))
         ckpt.completed_interval_indices = sorted(set(completed_indices))
 
@@ -1581,7 +1824,21 @@ class HistoricalCollectionCoordinator:
                 )
                 existing_cursor = ckpt.current_interval_cursor
                 if first_missing_ts is None:
-                    ckpt.current_interval_cursor = None
+                    interval = ckpt.missing_intervals[first_incomplete]
+                    confirmed_in_interval = sorted(
+                        bar
+                        for bar in self.confirmed_unavailable_map(ckpt)
+                        if int(interval["from_ts"]) <= bar < int(interval["to_ts"])
+                        and self._bar_is_open(ckpt.symbol, bar)
+                    )
+                    if confirmed_in_interval:
+                        # Resume at the topmost explicitly unavailable bar so the
+                        # retry re-requests only the unresolved region.
+                        ckpt.current_interval_cursor = (
+                            confirmed_in_interval[-1] + ckpt.timeframe_seconds
+                        )
+                    else:
+                        ckpt.current_interval_cursor = None
                 elif existing_cursor is not None and existing_cursor > int(first_missing_ts):
                     # A durable exclusive upper bound from a clean cancellation
                     # already covers the first missing candle; preserve it.
@@ -1669,9 +1926,39 @@ class HistoricalCollectionCoordinator:
 
                 if integrity is None:  # defensive; verification must produce a report
                     raise ValueError(f"Job {job_id}: integrity verification produced no report")
+                gap_aware = False
                 if not integrity.get("verified", False):
-                    err_msg = "; ".join(integrity.get("errors", [])) or "Coverage incomplete"
-                    raise ValueError(f"Job {job_id} failed integrity verification: {err_msg}")
+                    err_msg = "; ".join(integrity.get("errors", []) or []) or str(
+                        integrity.get("coverage_explanation") or "coverage incomplete"
+                    )
+                    if integrity.get("errors"):
+                        # Cryptographic or receipt failures are never a coverage
+                        # question: keep the established integrity-failure contract.
+                        raise ValueError(f"Job {job_id} failed integrity verification: {err_msg}")
+                    # Coverage is incomplete without any integrity error. Allow
+                    # gap-aware research snapshots for PARTIALLY_COLLECTED jobs with
+                    # confirmed source gaps and eligible provenance.
+                    classification = str(integrity.get("coverage_classification") or "UNVERIFIED")
+                    gap_aware = gap_aware_development_eligible(integrity)
+                    if gap_aware:
+                        # Gap-aware development research snapshot: register the verified
+                        # observations while the original collection stays
+                        # PARTIALLY_COLLECTED and every missing candle stays explicit.
+                        classification = "GAP_AWARE_RESEARCH"
+                        confirmed = sum(
+                            len(gap.get("confirmed_source_gaps") or [])
+                            for gap in integrity.get("coverage_gaps") or []
+                        )
+                        err_msg = (
+                            f"Gap-aware research snapshot: {confirmed} confirmed source gaps "
+                            f"documented, {integrity.get('unique_verified_candles', 0)} verified "
+                            f"candles. Original collection status: PARTIALLY_COLLECTED. {err_msg}"
+                        )
+                    else:
+                        raise ValueError(
+                            f"Job {job_id} is not eligible for an immutable research "
+                            f"snapshot ({classification}): {err_msg}"
+                        )
 
                 if binding_errors:
                     raise ValueError(
@@ -1686,7 +1973,7 @@ class HistoricalCollectionCoordinator:
                     raise ValueError(f"Job {job_id} has no verified parquet files to snapshot")
 
                 dataset_mgr = ResearchDatasetManager(self.repo_root)
-                discovered = dataset_mgr.discover_sources()
+                discovered = dataset_mgr.discover_sources(gap_aware_development=gap_aware)
                 repo_resolved = self.repo_root.resolve()
                 job_sources: list[Any] = []
                 matched_paths: set[str] = set()
@@ -1727,7 +2014,9 @@ class HistoricalCollectionCoordinator:
                         f"Job {job_id}: checkpoint or receipts changed before snapshot publication"
                     )
 
-                snapshot = dataset_mgr.prepare_dataset(sources=job_sources)
+                snapshot = dataset_mgr.prepare_dataset(
+                    sources=job_sources, gap_aware_development=gap_aware
+                )
                 published_pairs: dict[str, str] = {}
                 for record in snapshot.manifest.source_files:
                     try:
@@ -1786,6 +2075,180 @@ class HistoricalCollectionCoordinator:
             account_label=account_label,
             resume_after_cancel_token=stale_cancel_token,
         )
+
+    @staticmethod
+    def _bar_is_open(symbol: str, bar_ts: int) -> bool:
+        schedule = get_market_schedule(symbol)
+        if not schedule.is_schedule_verified:
+            return True
+        return schedule.is_market_open(datetime.fromtimestamp(bar_ts, UTC))
+
+    @classmethod
+    def _classify_failure(cls, integrity: dict[str, Any]) -> tuple[str, str]:
+        """Name the actual failure class; never emit an empty explanation."""
+        errors = [str(e) for e in integrity.get("errors", []) or []]
+        if errors:
+            return (
+                CollectionStatus.UNVERIFIED.value,
+                cls._integrity_failure_class(errors) + ": " + "; ".join(errors),
+            )
+        explanation = str(integrity.get("coverage_explanation") or "").strip()
+        classification = str(
+            integrity.get("coverage_classification") or COVERAGE_CLASSIFIED_UNEXPLAINED
+        )
+        if not explanation:
+            uncovered = int(integrity.get("uncovered_open_bars") or 0)
+            explanation = (
+                f"{uncovered} market-open bar(s) remain uncollected"
+                if uncovered
+                else "verification did not accept the collected coverage"
+            )
+        return (
+            CollectionStatus.PARTIALLY_COLLECTED.value,
+            f"{classification}: {explanation}",
+        )
+
+    @staticmethod
+    def _integrity_failure_class(errors: Sequence[str]) -> str:
+        text = " ".join(errors).lower()
+        if any(word in text for word in ("provenance", "account", "conflicting")):
+            return "CONFLICTING_PROVENANCE"
+        if any(word in text for word in ("checksum", "sha256", "digest", "hash")):
+            return COVERAGE_CLASSIFIED_INTEGRITY
+        return "RECEIPT_VALIDATION_FAILURE"
+
+    async def _probe_open_bar(
+        self,
+        *,
+        client: Any,
+        job_id: str,
+        ckpt_path: Path,
+        bar_ts: int,
+        covered: set[int],
+        is_synthetic: bool,
+        cancel_requested: Callable[[], bool],
+    ) -> str:
+        """Request exactly one unresolved open bar with a minimal window.
+
+        The count is deliberately tiny (2) so the broker's response window sits
+        immediately around the boundary and cannot clamp past the bar.
+        """
+        ckpt = CollectionCheckpoint.load(ckpt_path)
+        timeframe = ckpt.timeframe_seconds
+        confirmed = self.confirmed_unavailable_map(ckpt)
+        attempts = int(confirmed.get(bar_ts, {}).get("probes", 0))
+        if cancel_requested():
+            return "CANCELLED"
+        try:
+            batch = await self.collector.collect_from_broker(
+                client,
+                symbol=ckpt.symbol,
+                candle_size_seconds=timeframe,
+                end_time_ts=bar_ts + timeframe,
+                count=2,
+                chunk_size=2,
+                allow_partial=True,
+                single_page=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve gaps on transport failure
+            logger.warning("Targeted gap probe for %s failed: %s", bar_ts, exc)
+            return "FAILED"
+        if cancel_requested():
+            return "CANCELLED"
+
+        recovered = [c for c in batch if c.from_ts == bar_ts]
+        if recovered:
+            self.record_collected_batch(job_id=job_id, candles=recovered, is_synthetic=is_synthetic)
+            covered.add(bar_ts)
+            fresh = CollectionCheckpoint.load(ckpt_path)
+            refreshed = [
+                entry
+                for entry in fresh.confirmed_unavailable_bars
+                if int(entry.get("bar_ts", -1)) != bar_ts
+            ]
+            if len(refreshed) != len(fresh.confirmed_unavailable_bars):
+                fresh.confirmed_unavailable_bars = refreshed
+                fresh.save(ckpt_path)
+            return "RECOVERED"
+
+        fresh = CollectionCheckpoint.load(ckpt_path)
+        entries = [
+            entry
+            for entry in fresh.confirmed_unavailable_bars
+            if int(entry.get("bar_ts", -1)) != bar_ts
+        ]
+        entries.append({
+            "bar_ts": bar_ts,
+            "bar_utc": datetime.fromtimestamp(bar_ts, UTC).isoformat(),
+            "probes": attempts + 1,
+            "last_request_endtime": bar_ts + timeframe,
+            "last_request_count": 2,
+            "oldest_returned_ts": min((c.from_ts for c in batch), default=None),
+            "classification": COVERAGE_CLASSIFIED_UNAVAILABLE,
+        })
+        fresh.confirmed_unavailable_bars = sorted(entries, key=lambda e: int(e["bar_ts"]))
+        fresh.updated_at_utc = datetime.now(UTC).isoformat()
+        fresh.save(ckpt_path)
+        return "UNAVAILABLE"
+
+    async def _resolve_open_bar_run(
+        self,
+        *,
+        client: Any,
+        job_id: str,
+        ckpt_path: Path,
+        request_boundary: int,
+        page_oldest: int,
+        covered: set[int],
+        is_synthetic: bool,
+        cancel_requested: Callable[[], bool],
+    ) -> tuple[int, str]:
+        """Resolve open bars a page skipped between its oldest candle and ``to``.
+
+        Only the contiguous run of market-open, still-uncovered bars immediately
+        below the request boundary is considered: that is exactly the span a
+        page jumps when it paginates across a session closure.
+        """
+        ckpt = CollectionCheckpoint.load(ckpt_path)
+        timeframe = ckpt.timeframe_seconds
+        confirmed = self.confirmed_unavailable_map(ckpt)
+        run: list[int] = []
+        probe_ts = request_boundary - timeframe
+        while probe_ts >= page_oldest and len(run) <= MAX_GAP_PROBES_PER_PAGE:
+            if probe_ts in covered or not self._bar_is_open(ckpt.symbol, probe_ts):
+                break
+            run.append(probe_ts)
+            probe_ts -= timeframe
+        if not run:
+            return page_oldest, "NONE"
+
+        batch = run[:MAX_GAP_PROBES_PER_PAGE]
+        probed = 0
+        for bar_ts in batch:
+            existing = confirmed.get(bar_ts)
+            if existing is not None and int(existing.get("probes", 0)) >= MAX_PROBES_PER_OPEN_BAR:
+                continue
+            outcome = await self._probe_open_bar(
+                client=client,
+                job_id=job_id,
+                ckpt_path=ckpt_path,
+                bar_ts=bar_ts,
+                covered=covered,
+                is_synthetic=is_synthetic,
+                cancel_requested=cancel_requested,
+            )
+            if outcome == "CANCELLED":
+                return bar_ts, "CANCELLED"
+            if outcome in {"RECOVERED", "UNAVAILABLE"}:
+                probed += 1
+            logger.info(
+                "Gap probe %s (%s) -> %s",
+                bar_ts,
+                datetime.fromtimestamp(bar_ts, UTC).isoformat(),
+                outcome,
+            )
+        next_cursor = run[len(batch)] if len(run) > len(batch) else min(run)
+        return next_cursor, "PROBED" if probed else "NONE"
 
     async def execute_collection(
         self,
@@ -1924,6 +2387,44 @@ class HistoricalCollectionCoordinator:
                 from_ts = int(interval_dict["from_ts"])
                 to_ts = int(interval_dict["to_ts"])
 
+                # A finished pagination cursor is not proof of coverage. Recover
+                # every small residual gap, including later gaps in this same
+                # interval, using only receipt-verified coverage as the authority.
+                # However, a contiguous un-traversed prefix strictly below
+                # min(covered) after an interruption belongs to batch pagination.
+                missing_bars = [
+                    bar
+                    for bar in self._open_bars_in(
+                        ckpt.symbol, from_ts, to_ts, ckpt.timeframe_seconds
+                    )
+                    if bar not in covered
+                ]
+                is_untraversed_prefix = bool(
+                    covered and len(missing_bars) >= 3 and max(missing_bars) < min(covered)
+                )
+                if (
+                    covered
+                    and not is_untraversed_prefix
+                    and 0 < len(missing_bars) <= MAX_GAP_PROBES_PER_PAGE
+                ):
+                    for bar in missing_bars:
+                        outcome = await self._probe_open_bar(
+                            client=client,
+                            job_id=job_id,
+                            ckpt_path=ckpt_path,
+                            bar_ts=bar,
+                            covered=covered,
+                            is_synthetic=is_synthetic,
+                            cancel_requested=cancel_requested,
+                        )
+                        if outcome == "CANCELLED":
+                            return save_cancelled(bar + ckpt.timeframe_seconds)
+                    ckpt = CollectionCheckpoint.load(ckpt_path)
+                    ckpt.current_interval_cursor = from_ts
+                elif missing_bars:
+                    # Backward traversal must start above the latest missing bar.
+                    ckpt.current_interval_cursor = max(missing_bars) + ckpt.timeframe_seconds
+
                 if (
                     ckpt.current_interval_cursor is not None
                     and from_ts <= ckpt.current_interval_cursor < to_ts
@@ -2025,7 +2526,24 @@ class HistoricalCollectionCoordinator:
                         if progress_cb is not None:
                             progress_cb(self._build_progress(CollectionCheckpoint.load(ckpt_path)))
                     ckpt = CollectionCheckpoint.load(ckpt_path)
-                    cursor = min(c.from_ts for c in valid_chunk)
+                    page_oldest = min(c.from_ts for c in valid_chunk)
+                    # A page whose oldest candle lies far below the request
+                    # boundary jumps across a scheduled closure. The open bars in
+                    # that skipped span must never be lost: probe them precisely
+                    # before accepting the jump.
+                    cursor, gap_outcome = await self._resolve_open_bar_run(
+                        client=client,
+                        job_id=job_id,
+                        ckpt_path=ckpt_path,
+                        request_boundary=cursor,
+                        page_oldest=page_oldest,
+                        covered=covered,
+                        is_synthetic=is_synthetic,
+                        cancel_requested=cancel_requested,
+                    )
+                    if gap_outcome == "CANCELLED":
+                        return save_cancelled(cursor)
+                    ckpt = CollectionCheckpoint.load(ckpt_path)
                     ckpt.current_interval_cursor = cursor
                     ckpt.last_cursor_ts = cursor
                     ckpt.updated_at_utc = datetime.now(UTC).isoformat()
@@ -2034,15 +2552,39 @@ class HistoricalCollectionCoordinator:
                     if progress_cb is not None:
                         progress_cb(self._build_progress(ckpt))
 
-                if cursor <= from_ts or is_interval_within_scheduled_closure(
+                reached_boundary = cursor <= from_ts or is_interval_within_scheduled_closure(
                     ckpt.symbol, from_ts, cursor
-                ):
+                )
+                ckpt = CollectionCheckpoint.load(ckpt_path)
+                ckpt.attempted_intervals_count = max(ckpt.attempted_intervals_count, idx + 1)
+                confirmed_bars = self.confirmed_unavailable_map(ckpt)
+                uncovered_open = [
+                    bar
+                    for bar in self._open_bars_in(
+                        ckpt.symbol, from_ts, to_ts, ckpt.timeframe_seconds
+                    )
+                    if bar not in covered and bar not in confirmed_bars
+                ]
+                if reached_boundary and not uncovered_open:
                     if idx not in ckpt.completed_interval_indices:
                         ckpt.completed_interval_indices.append(idx)
                     ckpt.current_interval_cursor = None
                     ckpt.current_interval_index = idx + 1
                     ckpt.updated_at_utc = datetime.now(UTC).isoformat()
                     ckpt.save(ckpt_path)
+                elif reached_boundary:
+                    # Cursor arithmetic is not coverage proof: refuse to mark the
+                    # interval complete while open bars remain unresolved.
+                    first_missing = min(uncovered_open)
+                    return save_interrupted(
+                        CollectionStatus.PARTIALLY_COLLECTED,
+                        (
+                            f"Interval {idx} ({from_ts}..{to_ts}) has "
+                            f"{len(uncovered_open)} unresolved open bar(s); first "
+                            f"{datetime.fromtimestamp(first_missing, UTC).isoformat()}"
+                        ),
+                        first_missing + ckpt.timeframe_seconds,
+                    )
                 else:
                     return save_interrupted(
                         CollectionStatus.PARTIALLY_COLLECTED,
@@ -2068,24 +2610,23 @@ class HistoricalCollectionCoordinator:
                 return save_cancelled(final_cancel_cursor())
             if len(fresh.completed_interval_indices) == len(fresh.missing_intervals):
                 integrity = self.verify_job_integrity(job_id)
+                fresh.completed_interval_indices = list(
+                    integrity.get("reconstructed_completed_indices", [])
+                )
                 if cancel_requested():
                     return save_cancelled(final_cancel_cursor())
                 if integrity.get("verified", False):
                     fresh.status = CollectionStatus.COMPLETED_VERIFIED.value
                     fresh.failure_reason = None
                 else:
-                    fresh.status = (
-                        CollectionStatus.UNVERIFIED.value
-                        if integrity.get("errors")
-                        else CollectionStatus.PARTIALLY_COLLECTED.value
-                    )
-                    fresh.failure_reason = (
-                        "Collection completed but cryptographic verification failed: "
-                        + "; ".join(integrity.get("errors", []))
-                    )
+                    fresh.status, fresh.failure_reason = self._classify_failure(integrity)
             else:
                 fresh.status = CollectionStatus.PARTIALLY_COLLECTED.value
-                fresh.failure_reason = "Collection finished with uncollected open intervals"
+                fresh.failure_reason = (
+                    "INCOMPLETE_MARKET_COVERAGE: collection finished with "
+                    f"{len(fresh.missing_intervals) - len(fresh.completed_interval_indices)} "
+                    "uncollected open interval(s)"
+                )
             if cancel_requested():
                 return save_cancelled(final_cancel_cursor())
             fresh.updated_at_utc = datetime.now(UTC).isoformat()
@@ -2226,6 +2767,9 @@ class HistoricalCollectionCoordinator:
             account_id=account_id,
             account_label=account_label,
             is_synthetic=is_synthetic,
+            expected_open_bars=self.expected_open_bar_count(
+                canonical_symbol, [m.to_dict() for m in missing], timeframe_seconds
+            ),
         )
         ckpt_path = self.checkpoints_dir / f"{job_id}.json"
         ckpt.save(ckpt_path)
@@ -2362,10 +2906,103 @@ class HistoricalCollectionCoordinator:
                 ckpt.conflicts_count += res.quality_report.quarantined_conflicts_count
             ckpt.receipt_ids.append(receipt_id)
         ckpt.last_cursor_ts = min(timestamps)
+        # Telemetry must reflect the newest verified candle and the newest
+        # durable receipt, not the backward pagination cursor.
+        ckpt.latest_collected_ts = max(ckpt.latest_collected_ts or 0, max(timestamps))
         ckpt.updated_at_utc = datetime.now(UTC).isoformat()
         ckpt.save(ckpt_path)
 
         # Checkpoint registration is the commit point; finalization is idempotent
         # and is replayed by _recover_job_commit_state after a crash.
         self._finalize_receipt(receipt_id)
+        ckpt.last_receipt_sha256 = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+        ckpt.save(ckpt_path)
         return receipt
+
+
+def collection_center_library(repo_root: Path) -> dict[str, Any]:
+    """Read-only inventory of stored job counts, not fresh integrity verification.
+
+    File counts collapse repeated paths; overlapping files can still overlap in
+    timestamps. The UI labels these as receipt-declared rows. Verification is
+    an explicit background operation, never an inventory-refresh side effect.
+    """
+    root = Path(repo_root)
+    jobs: list[dict[str, Any]] = []
+    unique_files: dict[str, int] = {}
+    for path in sorted((root / DEFAULT_CHECKPOINT_DIR).glob("*.json")):
+        try:
+            ckpt = CollectionCheckpoint.load(path)
+            receipts = [
+                json.loads(
+                    (root / DEFAULT_RECEIPTS_DIR / f"{rid}.json").read_text(encoding="utf-8")
+                )
+                for rid in ckpt.receipt_ids
+            ]
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("Cannot inspect collection job %s: %s", path.name, exc)
+            continue
+        committed = [r for r in receipts if r.get("commit_state") == RECEIPT_COMMITTED]
+        for receipt in committed:
+            unique_files[str(receipt["parquet_relative_path"])] = int(receipt["candle_count"])
+        expected = HistoricalCollectionCoordinator.expected_open_bar_count(
+            ckpt.symbol, ckpt.missing_intervals, ckpt.timeframe_seconds
+        )
+        jobs.append({
+            "job_id": ckpt.job_id,
+            "symbol": ckpt.symbol,
+            "timeframe_seconds": ckpt.timeframe_seconds,
+            "status": ckpt.status,
+            "requested_from_utc": datetime.fromtimestamp(ckpt.requested_from_ts, UTC).isoformat(),
+            "requested_to_utc": datetime.fromtimestamp(ckpt.requested_to_ts, UTC).isoformat(),
+            "latest_collected_utc": datetime.fromtimestamp(
+                max(int(r["to_ts"]) for r in committed) - ckpt.timeframe_seconds, UTC
+            ).isoformat()
+            if committed
+            else None,
+            "receipt_count": len(committed),
+            "candles": ckpt.total_candles_collected,
+            "expected_open_bars": expected,
+            "percent_complete": 100.0 * ckpt.total_candles_collected / expected
+            if expected
+            else 0.0,
+            "coverage_classification": "VERIFY IN COLLECTION CENTER",
+            "confirmed_unavailable_utc": [
+                entry.get("bar_utc", "") for entry in ckpt.confirmed_unavailable_bars
+            ],
+            "failure_reason": None,
+            "receipt_ids": list(ckpt.receipt_ids),
+        })
+    jobs.sort(key=lambda job: str(job["job_id"]), reverse=True)
+    return {"jobs": jobs, "job_count": len(jobs), "unique_candles": sum(unique_files.values())}
+
+
+def collection_center_summary_text(repo_root: Path) -> str:
+    """Operator-facing Data Library section for Collection Center jobs."""
+    summary = collection_center_library(repo_root)
+    if not summary["jobs"]:
+        return ""
+    lines = [
+        f"COLLECTION CENTER JOBS ({summary['job_count']}) "
+        f"— receipt-verified candles: {summary['unique_candles']:,}",
+        "",
+    ]
+    for job in summary["jobs"]:
+        lines.append(
+            f"{job['job_id']}  |  {job['status']}\n"
+            f"  {job['symbol']} M{job['timeframe_seconds'] // 60} · "
+            f"{job['requested_from_utc'][:19]} .. {job['requested_to_utc'][:19]}\n"
+            f"  Stored coverage estimate: {job['percent_complete']:.2f}% of "
+            f"{job['expected_open_bars']:,} open bars · {job['candles']:,} candles "
+            f"in {job['receipt_count']} receipt(s)\n"
+            f"  Latest receipt-declared candle: {job['latest_collected_utc'] or 'none'}\n"
+            f"  Coverage classification: {job['coverage_classification']}"
+        )
+        if job["confirmed_unavailable_utc"]:
+            lines.append(
+                "  Confirmed unavailable open bars: " + ", ".join(job["confirmed_unavailable_utc"])
+            )
+        if job["failure_reason"]:
+            lines.append(f"  Status note: {job['failure_reason']}")
+        lines.append("")
+    return "\n".join(lines).rstrip()

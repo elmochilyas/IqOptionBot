@@ -7,12 +7,17 @@ and threshold-based directional decisioning with latency telemetry.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Final
 
 import numpy as np
 
+from iqoption_research.inference.frozen_policy import (
+    FrozenThresholdPolicy,
+    resolve_frozen_policy,
+)
 from iqoption_research.inference.validation import ModelIntegrityValidator
 from iqoption_research.ml.tracking.artifacts import ModelBundle
 from iqoption_research.research.backtest.models import SignalDirection
@@ -39,6 +44,10 @@ class InferenceResult:
     feature_count: int
     calibrated_prob_up: float = 0.5
     side_probability: float = 0.5
+    effective_call_threshold: float = DEFAULT_CALL_THRESHOLD
+    effective_put_threshold: float = DEFAULT_PUT_THRESHOLD
+    threshold_source: str = "runtime_default"
+    calibration_version: str = "1.0"
 
 
 class ModelInferencePipeline:
@@ -59,8 +68,24 @@ class ModelInferencePipeline:
                 f"put_threshold ({put_threshold})"
             )
         self.bundle = bundle
-        self.call_threshold = call_threshold
-        self.put_threshold = put_threshold
+        self._frozen_policy: FrozenThresholdPolicy | None = resolve_frozen_policy(bundle)
+        if self._frozen_policy is not None:
+            if (
+                call_threshold != DEFAULT_CALL_THRESHOLD or put_threshold != DEFAULT_PUT_THRESHOLD
+            ) and (
+                not math.isclose(call_threshold, self._frozen_policy.call_threshold)
+                or not math.isclose(put_threshold, self._frozen_policy.put_threshold)
+            ):
+                raise ValueError(
+                    "FROZEN_THRESHOLD_CONFLICT: caller thresholds conflict with verified policy"
+                )
+            self.call_threshold = self._frozen_policy.call_threshold
+            self.put_threshold = self._frozen_policy.put_threshold
+            self.threshold_source = self._frozen_policy.source
+        else:
+            self.call_threshold = call_threshold
+            self.put_threshold = put_threshold
+            self.threshold_source = "runtime_default"
         self.validator = validator or ModelIntegrityValidator()
 
         # Validate bundle at initialization
@@ -94,6 +119,12 @@ class ModelInferencePipeline:
     def feature_names(self) -> tuple[str, ...]:
         return self._feature_names
 
+    def _calibration_version(self) -> str:
+        """Return the calibration implementation version bound to this bundle."""
+        if self.bundle.calibrator is None:
+            return "none"
+        return self.bundle.calibrator.fit_version
+
     def infer(self, feature_row: FeatureRow) -> InferenceResult:
         """Execute full inference pipeline on an incoming causal FeatureRow."""
         start_time = time.perf_counter()
@@ -117,6 +148,10 @@ class ModelInferencePipeline:
                 feature_count=len(feature_row.features),
                 calibrated_prob_up=0.5,
                 side_probability=0.5,
+                effective_call_threshold=self.call_threshold,
+                effective_put_threshold=self.put_threshold,
+                threshold_source=self.threshold_source,
+                calibration_version=self._calibration_version(),
             )
 
         try:
@@ -141,6 +176,34 @@ class ModelInferencePipeline:
                 cal_prob_up = float(cal_dist[0, 1])
             else:
                 cal_prob_up = raw_prob_up
+
+            degeneracy_reason = (
+                self.bundle.calibrator.degeneracy_reason
+                if self.bundle.calibrator is not None
+                else None
+            )
+            if degeneracy_reason is not None:
+                latency = (time.perf_counter() - start_time) * 1000.0
+                return InferenceResult(
+                    direction=SignalDirection.HOLD,
+                    calibrated_probability=cal_prob_up,
+                    raw_probability=raw_prob_up,
+                    confidence=abs(cal_prob_up - 0.5),
+                    abstention_reason=(
+                        f"{degeneracy_reason}: fitted sigmoid slope is non-informative; "
+                        "probability is not reliable confidence"
+                    ),
+                    latency_ms=latency,
+                    candle_timestamp=candle_ts,
+                    model_name=self._model_name,
+                    feature_count=len(self._feature_names),
+                    calibrated_prob_up=cal_prob_up,
+                    side_probability=0.5,
+                    effective_call_threshold=self.call_threshold,
+                    effective_put_threshold=self.put_threshold,
+                    threshold_source=self.threshold_source,
+                    calibration_version=self._calibration_version(),
+                )
 
             # 6. Directional decision & abstention zone
             # cal_prob_up is canonical P(UP).
@@ -178,6 +241,10 @@ class ModelInferencePipeline:
                 feature_count=len(self._feature_names),
                 calibrated_prob_up=cal_prob_up,
                 side_probability=effective_prob,
+                effective_call_threshold=self.call_threshold,
+                effective_put_threshold=self.put_threshold,
+                threshold_source=self.threshold_source,
+                calibration_version=self._calibration_version(),
             )
 
         except Exception as exc:
@@ -195,4 +262,8 @@ class ModelInferencePipeline:
                 feature_count=len(self._feature_names),
                 calibrated_prob_up=0.5,
                 side_probability=0.5,
+                effective_call_threshold=self.call_threshold,
+                effective_put_threshold=self.put_threshold,
+                threshold_source=self.threshold_source,
+                calibration_version=self._calibration_version(),
             )

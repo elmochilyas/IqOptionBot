@@ -398,8 +398,13 @@ class ModelLaboratoryPanel:
         if not messagebox.askyesno(
             "Prepare Research Snapshot",
             "Prepare an immutable, deduplicated, and conflict-quarantined research snapshot "
-            "from all eligible authentic datasets?\n\nThis runs entirely offline without "
-            "modifying original data.",
+            "from all eligible authentic datasets?\n\n"
+            "Gap-aware development mode: independently verified observations from a "
+            "PARTIALLY_COLLECTED job are included only when every remaining uncovered bar "
+            "is confirmed source unavailability. Missing candles stay missing and are "
+            "recorded as gaps; nothing is interpolated. Confirmatory evaluation data "
+            "remains subject to its own frozen protocol.\n\n"
+            "This runs entirely offline without modifying original data.",
         ):
             return
 
@@ -407,7 +412,9 @@ class ModelLaboratoryPanel:
         self.dataset_status_label.configure(
             text="Preparing research dataset snapshot in background..."
         )
-        self.active_future = self.dashboard.executor.submit(self.manager.prepare_dataset)
+        self.active_future = self.dashboard.executor.submit(
+            self.manager.prepare_dataset, gap_aware_development=True
+        )
 
     def run_data_audit_action(self) -> None:
         """Background authentic market data audit and sufficiency check."""

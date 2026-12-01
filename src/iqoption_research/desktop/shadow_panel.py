@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import time
 import tkinter as tk
 from concurrent.futures import Future
 from tkinter import messagebox, ttk
@@ -11,6 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 from iqoption_research.campaign.registry import CampaignRegistry
 from iqoption_research.desktop.observation_center import ObservationCenterController
+from iqoption_research.desktop_observation.contracts import DesktopObservationSnapshot
+from iqoption_research.desktop_observation.journal import COMPARISONS_FILE
 from iqoption_research.research.dataset_manager import ResearchDatasetManager
 from iqoption_research.shadow.journal import (
     DEFAULT_SHADOW_SESSIONS_DIR,
@@ -64,6 +67,9 @@ class ShadowEvaluationPanel:
     btn_export_obs_evidence: ttk.Button
     obs_history_tree: ttk.Treeview
     obs_log_text: tk.Text
+    desktop_shadow_status: ttk.Label
+    desktop_shadow_details: ttk.Label
+    desktop_shadow_note: ttk.Label
 
     def __init__(self, dashboard: Dashboard, notebook: ttk.Notebook) -> None:
         self.dashboard = dashboard
@@ -489,6 +495,88 @@ class ShadowEvaluationPanel:
 
     def _build_observation_tab(self) -> None:
         self.observation_center.build_ui(self.obs_frame)
+        container = self.observation_center.obs_scroll_inner
+        if container is None:
+            raise RuntimeError("observation scroll container was not initialized")
+        section = ttk.LabelFrame(
+            container,
+            text="Prospective Observation · Desktop Shadow (Read Only)",
+            padding=8,
+        )
+        section.pack(
+            fill="x",
+            pady=(10, 0),
+            before=container.winfo_children()[0],
+        )
+        self.desktop_shadow_status = ttk.Label(
+            section,
+            text="Desktop Shadow: UNAVAILABLE",
+            wraplength=900,
+        )
+        self.desktop_shadow_status.pack(anchor="w")
+        self.desktop_shadow_details = ttk.Label(
+            section,
+            text="No capture has been performed. Visibility uses the cached sidecar snapshot only.",
+            wraplength=900,
+        )
+        self.desktop_shadow_details.pack(anchor="w", pady=(2, 0))
+        self.desktop_shadow_note = ttk.Label(
+            section,
+            text=(
+                "Visible UI state only. MATCH is not order execution, broker routing, "
+                "wallet isolation, or verified settlement."
+            ),
+            foreground="#9c3414",
+            wraplength=900,
+        )
+        self.desktop_shadow_note.pack(anchor="w", pady=(4, 0))
+        self._tick_desktop_shadow_status()
+
+    def _tick_desktop_shadow_status(self) -> None:
+        """Read the cached snapshot only; never capture or OCR on the UI thread."""
+        service = getattr(self.dashboard, "desktop_observation", None)
+        if service is None:
+            return
+        try:
+            snapshot = service.latest()
+            if not isinstance(snapshot, DesktopObservationSnapshot):
+                return
+        except Exception:  # noqa: BLE001
+            self.desktop_shadow_status.config(text="Desktop Shadow: UNAVAILABLE")
+            return
+        self.desktop_shadow_status.config(
+            text=(
+                f"Desktop Shadow: {snapshot.recognition_status.value} / "
+                f"{snapshot.readiness} / UI account {snapshot.account_mode.value} / "
+                f"{snapshot.evidence_class}"
+            )
+        )
+        asset = snapshot.asset or "UNKNOWN"
+        otc = snapshot.otc_status.value
+        family = snapshot.instrument_class.value
+        captured = snapshot.captured_at_utc or "never"
+        age = time.time() - snapshot.captured_at_epoch
+        comparison_entry = service.journal.read_last(COMPARISONS_FILE) or {}
+        comparison = comparison_entry.get("record", {})
+        comparison_status = comparison.get("status", "NO DECISIONS")
+        comparison_time = comparison.get("created_at_utc", "never")
+        field_results = comparison.get("field_results", {})
+        expiration = snapshot.expiration.duration_seconds
+        if expiration is None:
+            expiration = snapshot.expiration.absolute_ts
+        self.desktop_shadow_details.config(
+            text=(
+                f"Asset {asset} ({otc}) | Class {family} | Captured {captured} | "
+                f"Age {age:.1f}s | Application {'AVAILABLE' if snapshot.app_available else 'UNAVAILABLE'}\n"
+                f"Balance {snapshot.balance} | Amount {snapshot.investment_amount} | "
+                f"Expiration {expiration} ({snapshot.expiration.kind.value}) | "
+                f"Payout {snapshot.observed_payout_pct}% / calculated {snapshot.calculated_payout_pct}%\n"
+                f"Safety {snapshot.safety_status.value} | Focus {snapshot.focus_status} | "
+                f"STOP {'ACTIVE' if snapshot.stop_file_present else 'clear'} | Panel {snapshot.non_trading_panel_state} | Genuine execution DISABLED\n"
+                f"Last shadow {comparison_status} at {comparison_time} | {field_results}"
+                f"\nReasons: {comparison.get('reasons', [])}"
+            )
+        )
 
     def _on_obs_mode_changed(self) -> None:
         self.observation_center.on_mode_changed()
@@ -738,6 +826,7 @@ class ShadowEvaluationPanel:
 
     def tick(self) -> None:
         """Called periodically by dashboard main event loop."""
+        self._tick_desktop_shadow_status()
         if self.active_future is not None and self.active_future.done():
             fut = self.active_future
             self.active_future = None

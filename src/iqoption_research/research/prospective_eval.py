@@ -27,6 +27,7 @@ from iqoption_research.ml.calibration.metrics import (
     compute_reliability_curve,
     log_loss_score,
 )
+from iqoption_research.ml.preflight import compute_candle_content_digest
 from iqoption_research.ml.tracking.artifacts import (
     load_model_bundle,
     verify_manifest,
@@ -52,6 +53,12 @@ FROZEN_TRAINING_PRIOR_UP: Final[float] = UNVERIFIED_HEURISTIC_PRIOR_UP
 PROVENANCE_SYNTHETIC: Final[str] = "SYNTHETIC"
 PROVENANCE_UNVERIFIED: Final[str] = "UNVERIFIED"
 PROVENANCE_LOCAL_BROKER_COLLECTION_VERIFIED: Final[str] = "LOCAL_BROKER_COLLECTION_VERIFIED"
+
+# Exact values from the durable collection receipt contract. They are repeated
+# here to keep provenance verification independent of the collector's imports.
+COLLECTION_RECEIPT_SCHEMA_VERSION: Final[str] = "2"
+COLLECTION_RECEIPT_COMMITTED: Final[str] = "COMMITTED"
+COLLECTION_RECEIPT_AUTHENTIC: Final[str] = "AUTHENTIC_BROKER_COLLECTION"
 
 TRUSTED_BROKER_PROVENANCES: Final[frozenset[str]] = frozenset({
     PROVENANCE_LOCAL_BROKER_COLLECTION_VERIFIED,
@@ -849,6 +856,222 @@ def extract_verified_availability_ns(candle: Candle) -> int | None:
     return val_ns
 
 
+def _collection_receipt_raw_payload_sha256(candles: list[Candle]) -> str:
+    """Legacy receipt payload binding over the original OHLC tuple representation."""
+    raw = "".join(f"{c.from_ts}:{c.open}:{c.high}:{c.low}:{c.close}" for c in candles).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _collection_receipt_index(receipts_dir: Path) -> dict[str, list[Path]]:
+    """Index durable receipts by the repository-relative Parquet path they bind."""
+    by_path: dict[str, list[Path]] = {}
+    if not receipts_dir.is_dir():
+        return by_path
+    for receipt_path in sorted(receipts_dir.glob("rcpt_*.json")):
+        try:
+            data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            # A malformed receipt cannot promote any candle. Promotion still
+            # requires a valid receipt bound to the exact target path.
+            continue
+        if not isinstance(data, dict):
+            continue
+        rel = str(data.get("parquet_relative_path") or "").strip().replace("\\", "/")
+        if rel:
+            by_path.setdefault(rel, []).append(receipt_path)
+    return by_path
+
+
+def _verify_collection_receipt_provenance(
+    parquet_path: Path,
+    *,
+    receipt_paths: list[Path],
+    repo_root: Path,
+    symbol: str,
+    candle_size_seconds: int,
+    parquet_sha: str,
+    sidecar_synthetic: bool,
+) -> tuple[str, str] | None:
+    """Verify an existing durable collection receipt against its bound Parquet file."""
+    if not receipt_paths:
+        return None
+
+    try:
+        expected_rel_path = parquet_path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return None
+    verified: list[tuple[str, str]] = []
+    provenance_claims: set[tuple[str, ...]] = set()
+    for receipt_path in receipt_paths:
+        try:
+            data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ProspectiveEvaluationError(
+                f"Unreadable collection receipt: {receipt_path.name}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise ProspectiveEvaluationError(
+                f"Invalid collection receipt object: {receipt_path.name}"
+            )
+
+        required = (
+            "receipt_id",
+            "batch_id",
+            "job_id",
+            "schema_version",
+            "commit_state",
+            "source_provenance",
+            "symbol",
+            "timeframe_seconds",
+            "from_ts",
+            "to_ts",
+            "candle_count",
+            "first_candle_open",
+            "last_candle_close",
+            "raw_payload_sha256",
+            "parquet_sha256",
+            "candle_content_sha256",
+            "parquet_relative_path",
+        )
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise ProspectiveEvaluationError(
+                f"{receipt_path.name}: missing collection receipt fields {sorted(missing)}"
+            )
+
+        rel_path = str(data["parquet_relative_path"]).strip().replace("\\", "/")
+        if rel_path != expected_rel_path:
+            # The receipt indexes by bound path; a differently bound receipt
+            # cannot promote these candles and is not a conflict here.
+            continue
+        if str(data["symbol"]).strip().upper() != symbol.strip().upper():
+            continue
+        try:
+            if int(data["timeframe_seconds"]) != candle_size_seconds:
+                continue
+            from_ts = int(data["from_ts"])
+            to_ts = int(data["to_ts"])
+        except (TypeError, ValueError) as exc:
+            raise ProspectiveEvaluationError(
+                f"{receipt_path.name}: invalid numeric receipt fields"
+            ) from exc
+
+        if sidecar_synthetic:
+            raise ProspectiveEvaluationError(
+                f"Conflicting provenance for {parquet_path.name}: sidecar declares synthetic "
+                "but a broker collection receipt claims authentic candles"
+            )
+
+        receipt_id = str(data["receipt_id"])
+        job_id = str(data["job_id"])
+        content_sha = str(data["candle_content_sha256"]).strip().lower()
+        expected_id = f"rcpt_{job_id}_{from_ts}_{to_ts}_{content_sha[:12]}"
+        if (
+            receipt_path.stem != receipt_id
+            or str(data["batch_id"]) != receipt_id
+            or receipt_id != expected_id
+        ):
+            raise ProspectiveEvaluationError(
+                f"{receipt_path.name}: receipt identity/content binding mismatch"
+            )
+        if str(data["schema_version"]) != COLLECTION_RECEIPT_SCHEMA_VERSION:
+            raise ProspectiveEvaluationError(
+                f"{receipt_path.name}: unsupported receipt schema version"
+            )
+        if str(data["commit_state"]) != COLLECTION_RECEIPT_COMMITTED:
+            raise ProspectiveEvaluationError(f"{receipt_path.name}: receipt is not COMMITTED")
+        if str(data["source_provenance"]) != COLLECTION_RECEIPT_AUTHENTIC:
+            raise ProspectiveEvaluationError(
+                f"{receipt_path.name}: receipt does not declare authentic broker collection"
+            )
+        if str(data["parquet_sha256"]).strip().lower() != parquet_sha:
+            raise ProspectiveEvaluationError(
+                f"{receipt_path.name}: receipt Parquet checksum mismatch"
+            )
+
+        try:
+            candles = read_candles_parquet(
+                parquet_path,
+                expected_symbol=symbol,
+                verify_checksum=True,
+                expected_checksum=parquet_sha,
+            )
+        except Exception as exc:
+            raise ProspectiveEvaluationError(
+                f"{receipt_path.name}: cannot verify bound Parquet: {type(exc).__name__}"
+            ) from exc
+        if len(candles) != int(data["candle_count"]):
+            raise ProspectiveEvaluationError(f"{receipt_path.name}: candle count mismatch")
+        if not candles:
+            raise ProspectiveEvaluationError(f"{receipt_path.name}: bound Parquet is empty")
+        if candles[0].from_ts != from_ts or candles[-1].to_ts != to_ts:
+            raise ProspectiveEvaluationError(
+                f"{receipt_path.name}: receipt time boundaries do not match Parquet"
+            )
+        if float(candles[0].open).hex() != float(data["first_candle_open"]).hex():
+            raise ProspectiveEvaluationError(f"{receipt_path.name}: first open mismatch")
+        if float(candles[-1].close).hex() != float(data["last_candle_close"]).hex():
+            raise ProspectiveEvaluationError(f"{receipt_path.name}: last close mismatch")
+        if compute_candle_content_digest(candles) != content_sha:
+            raise ProspectiveEvaluationError(f"{receipt_path.name}: candle content digest mismatch")
+        if (
+            _collection_receipt_raw_payload_sha256(candles)
+            != str(data["raw_payload_sha256"]).strip().lower()
+        ):
+            raise ProspectiveEvaluationError(f"{receipt_path.name}: raw payload hash mismatch")
+        seen: set[int] = set()
+        for index, candle in enumerate(candles):
+            if (
+                candle.size.value != candle_size_seconds
+                or candle.to_ts - candle.from_ts != candle_size_seconds
+                or candle.symbol.strip().upper() != symbol.strip().upper()
+                or candle.from_ts in seen
+            ):
+                raise ProspectiveEvaluationError(
+                    f"{receipt_path.name}: invalid bound candle at index {index}"
+                )
+            seen.add(candle.from_ts)
+        verified.append((receipt_id, content_sha))
+        provenance_claims.add(
+            tuple(
+                str(data.get(key, ""))
+                for key in (
+                    "source_provenance",
+                    "source",
+                    "acquisition_method",
+                    "account_classification",
+                    "account_provenance",
+                    "practice_wallet_authority",
+                )
+            )
+        )
+
+    if not verified:
+        return None
+    # Genuine conflict: different candle content SHAs or different provenance claims
+    content_shas = {content_sha for _, content_sha in verified}
+    if len(content_shas) > 1:
+        raise ProspectiveEvaluationError(
+            f"Conflicting collection receipts for {parquet_path.name}: {sorted(set(verified))}"
+        )
+    # If provenance claims differ, that's also a genuine conflict
+    if len(provenance_claims) > 1:
+        raise ProspectiveEvaluationError(
+            f"Conflicting collection receipts for {parquet_path.name}: {sorted(set(verified))}"
+        )
+    # Several receipts may bind the same Parquet file with byte-identical candle
+    # content: the same range re-acquired by another job reproduces the same file
+    # name, hash and content digest. That is legitimate repeated acquisition, not
+    # an integrity conflict. Only differing content is a conflict.
+    # Preserve the entire sorted acquisition set in downstream candle_sources;
+    # no acquisition is arbitrarily preferred and the candle is loaded once.
+    return PROVENANCE_LOCAL_BROKER_COLLECTION_VERIFIED, "|".join(
+        sorted({receipt_id for receipt_id, _ in verified})
+    )
+
+
 def verify_parquet_file_provenance(
     parquet_path: Path,
     *,
@@ -856,14 +1079,17 @@ def verify_parquet_file_provenance(
     catalog: DatasetCatalog | None = None,
     symbol: str = "EURUSD",
     candle_size_seconds: int = 60,
+    receipt_paths: list[Path] | None = None,
+    repo_root: Path | None = None,
 ) -> tuple[str, str | None]:
     """Resolve verifiable broker provenance for a Parquet candle file.
 
     Evaluates the file against local acquisition records and content integrity:
     1. An existing collection or ingestion record identifying broker source.
     2. Explicit is_synthetic=False and consistent symbol, timeframe, dataset identity.
-    3. File and sidecar checksums verified against previously recorded trusted catalog receipt.
-    4. No provenance conflicts between catalog, sidecar, candle and collection record.
+    3. File and sidecar checksums verified against a durable collection receipt or
+       previously recorded trusted catalog entry.
+    4. No provenance conflicts between catalog, receipt, sidecar, candle and collection record.
 
     Returns:
         tuple[provenance_status, source_identifier]
@@ -908,6 +1134,19 @@ def verify_parquet_file_provenance(
             rel_path_str = parquet_path.name
     else:
         rel_path_str = parquet_path.name
+
+    if receipt_paths and repo_root is not None:
+        receipt_provenance = _verify_collection_receipt_provenance(
+            parquet_path,
+            receipt_paths=receipt_paths,
+            repo_root=repo_root,
+            symbol=symbol,
+            candle_size_seconds=candle_size_seconds,
+            parquet_sha=computed_file_sha,
+            sidecar_synthetic=is_sidecar_synthetic,
+        )
+        if receipt_provenance is not None:
+            return receipt_provenance
 
     if catalog is None:
         if is_sidecar_synthetic:
@@ -1673,17 +1912,24 @@ def load_candles_from_storage(
 
     catalog_file: Path | None = catalog_path
     if catalog_file is None:
-        candidate = storage_dir / "catalog.db"
-        if candidate.is_file():
-            catalog_file = candidate
-        else:
-            candidate_parent = storage_dir.parent / "catalog.db"
-            if candidate_parent.is_file():
-                catalog_file = candidate_parent
+        for candidate in (
+            storage_dir / "catalog.db",
+            storage_dir.parent / "catalog.db",
+            storage_dir.parent / "parquet_candles" / "catalog.db",
+        ):
+            if candidate.is_file():
+                catalog_file = candidate
+                break
 
     cat: DatasetCatalog | None = None
     if catalog_file is not None and catalog_file.is_file():
         cat = DatasetCatalog(catalog_file)
+
+    # Durable collection receipts are the authoritative local acquisition
+    # evidence for this repository layout. The catalog is a supplementary
+    # source and may be absent or empty without weakening receipt verification.
+    repo_root = storage_dir.parent.parent
+    receipts_by_path = _collection_receipt_index(storage_dir.parent / "collection_receipts")
 
     parquet_files = sorted(storage_dir.rglob("*.parquet"))
     for pf in parquet_files:
@@ -1704,6 +1950,11 @@ def load_candles_from_storage(
             rel_path_str = str(pf.resolve().relative_to(storage_dir.resolve()).as_posix())
         except ValueError:
             rel_path_str = pf.name
+        try:
+            repo_rel_path = str(pf.resolve().relative_to(repo_root.resolve()).as_posix())
+        except ValueError:
+            repo_rel_path = pf.name
+        receipt_paths = list(dict.fromkeys(receipts_by_path.get(repo_rel_path, [])))
 
         prov_status, dataset_id = verify_parquet_file_provenance(
             pf,
@@ -1711,6 +1962,8 @@ def load_candles_from_storage(
             catalog=cat,
             symbol=symbol,
             candle_size_seconds=candle_size_seconds,
+            receipt_paths=receipt_paths,
+            repo_root=repo_root,
         )
         source_id = dataset_id or rel_path_str
         source_file_fingerprints[source_id] = pf_sha

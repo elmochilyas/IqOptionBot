@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import numpy as np
 from scipy.optimize import minimize
@@ -30,6 +30,14 @@ class CalibrationMethod(StrEnum):
 
 class CalibrationError(ModelError, ValueError):
     """Raised when probability calibration fails validation, fitting, or inference."""
+
+
+# Version 1 artifacts include the legacy behavior where a non-positive Platt
+# slope was floored without refitting the intercept. Version 2 constrains the
+# optimizer and refits the intercept under that constraint.
+CALIBRATION_FIT_VERSION: Final[str] = "2.0"
+LEGACY_CALIBRATION_FIT_VERSION: Final[str] = "1.0"
+DEGENERATE_SIGMOID_SLOPE: Final[float] = 1e-6
 
 
 class ProbabilityCalibrator:
@@ -79,6 +87,7 @@ class ProbabilityCalibrator:
         )
         self._clip_eps: float = float(clip_eps)
         self._is_fitted: bool = False
+        self._fit_version: str = CALIBRATION_FIT_VERSION
         self._classes: np.ndarray = np.array([0, 1], dtype=np.int64)
 
         # Platt / Sigmoid parameters: P(y=1|p) = expit(A * p + B)
@@ -105,6 +114,33 @@ class ProbabilityCalibrator:
     def is_fitted(self) -> bool:
         """True if calibrator has been fitted on validation predictions, False otherwise."""
         return self._is_fitted
+
+    @property
+    def fit_version(self) -> str:
+        """Version of the fitting implementation that produced this calibrator."""
+        return self._fit_version
+
+    @property
+    def degeneracy_reason(self) -> str | None:
+        """Return a stable abstention code for confirmed degenerate artifacts.
+
+        This is an artifact-level diagnosis based on fitted parameters, not a
+        claim about probability variation over a short observed market period.
+        """
+        if not self._is_fitted:
+            return None
+        if self._method != CalibrationMethod.SIGMOID.value:
+            return None
+        if self._slope is None:
+            return None
+        if abs(self._slope) <= DEGENERATE_SIGMOID_SLOPE:
+            return "DEGENERATE_CALIBRATION"
+        return None
+
+    @property
+    def is_degenerate(self) -> bool:
+        """Whether this artifact has a confirmed degenerate sigmoid calibration."""
+        return self.degeneracy_reason is not None
 
     @property
     def classes_(self) -> np.ndarray:
@@ -262,12 +298,26 @@ class ProbabilityCalibrator:
         slope = float(res.x[0])
         intercept = float(res.x[1])
 
-        # Enforce positive slope to guarantee ranking monotonicity
+        # Enforce non-negative slope to guarantee ranking monotonicity. The
+        # legacy implementation replaced a negative slope with a tiny positive
+        # value but retained the unconstrained intercept, producing an
+        # essentially constant calibration. Refit both parameters under the
+        # constraint instead.
         if slope <= 0.0:
-            slope = 1e-6
+            constrained = minimize(
+                loss_and_grad,
+                np.array([0.0, intercept], dtype=np.float64),
+                method="L-BFGS-B",
+                jac=True,
+                bounds=[(0.0, None), (None, None)],
+                options={"gtol": 1e-6, "ftol": 1e-12, "maxiter": 100},
+            )
+            slope = float(constrained.x[0])
+            intercept = float(constrained.x[1])
 
         self._slope = slope
         self._intercept = intercept
+        self._fit_version = CALIBRATION_FIT_VERSION
 
     def _fit_isotonic(
         self,
@@ -356,6 +406,7 @@ class ProbabilityCalibrator:
             "clip_eps": self._clip_eps,
             "is_fitted": self._is_fitted,
             "classes": self._classes.tolist(),
+            "fit_version": self._fit_version,
         }
 
         if self._method == CalibrationMethod.SIGMOID.value:
@@ -382,6 +433,7 @@ class ProbabilityCalibrator:
             method=data["method"],
             clip_eps=float(data.get("clip_eps", 1e-15)),
         )
+        instance._fit_version = str(data.get("fit_version", LEGACY_CALIBRATION_FIT_VERSION))
         if not data.get("is_fitted"):
             return instance
 

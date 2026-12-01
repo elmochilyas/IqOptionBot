@@ -1,0 +1,54 @@
+"""Selected job configuration and receipt-derived coverage in the existing Tk panel."""
+
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+from types import SimpleNamespace
+
+from iqoption_research.desktop.collection_center_panel import CollectionCenterPanel
+from iqoption_research.market_data.collection_engine import (
+    CollectionCheckpoint,
+    HistoricalCollectionCoordinator,
+)
+
+
+def test_selected_job_replaces_defaults_and_reports_unverified_intervals(tmp_path: Path) -> None:
+    coord = HistoricalCollectionCoordinator(tmp_path)
+    job, _, _ = coord.plan_collection(
+        symbol="EURUSD",
+        start_utc="2026-11-23T10:00:00Z",
+        end_utc="2026-11-23T10:05:00Z",
+        timeframe_seconds=60,
+    )
+    path = coord.checkpoints_dir / f"{job}.json"
+    checkpoint = CollectionCheckpoint.load(path)
+    checkpoint.status = "PARTIALLY_COLLECTED"
+    checkpoint.current_interval_index = 1
+    checkpoint.account_id = "account_b"
+    checkpoint.save(path)
+    window = tk.Tk()
+    window.withdraw()
+    panel = CollectionCenterPanel(
+        SimpleNamespace(root=tmp_path, window=window), ttk.Notebook(window)
+    )
+    try:
+        panel._accounts_map = {"Account A": "account_a", "Account B": "account_b"}
+        panel.combo_account.set("Account A")
+        panel.combo_timeframe.set("300 (M5 - 5 Minutes)")
+        panel.combo_jobs.set(
+            next(label for label, value in panel._jobs_map.items() if value == job)
+        )
+        panel._last_verification_report = {"job_id": "different_job"}
+        panel._on_job_selected()
+        assert panel._get_timeframe_seconds() == 60
+        assert panel.combo_account.get() == "Account B"
+        assert panel.entry_start_utc.get() == "2026-11-23T10:00:00+00:00"
+        assert panel.entry_end_utc.get() == "2026-11-23T10:05:00+00:00"
+        assert panel.lbl_intervals.cget("text") == "1 / 1"
+        assert str(panel.btn_resume.cget("state")) == "normal"
+        assert str(panel.btn_start.cget("state")) == "disabled"
+        assert panel._last_verification_report is None
+        assert str(panel.btn_export_report.cget("state")) == "disabled"
+    finally:
+        panel.shutdown()
+        window.destroy()

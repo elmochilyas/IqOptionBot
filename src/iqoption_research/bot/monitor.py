@@ -51,6 +51,19 @@ class BotStatusSnapshot:
     last_completed_candle_time: str | None = None
     accepted_candles_count: int = 0
     reconnection_attempts: int = 0
+    reconnect_attempts_total: int = 0
+    reconnect_requests_total: int = 0
+    reconnect_noops_total: int = 0
+    reconnect_exhaustions_total: int = 0
+    last_reconnect_result: str = "none"
+    last_reconnect_reason: str | None = None
+    account_evidence_source: str = "authoritative_broker"
+    safety_verdict: str | None = None
+    safety_block_reason: str | None = None
+    original_rejection_reason: str | None = None
+    safety_verification_age_seconds: float | None = None
+    risk_halt_reason: str | None = None
+    risk_halt_ts: float | None = None
     prediction_count: int = 0
     buffered_prediction_count: int = 0
     paper_trades_count: int = 0
@@ -63,6 +76,36 @@ class BotStatusSnapshot:
     journal_records_count: int = 0
     unresolved_predictions_count: int = 0
     directional_accuracy_pct: float | None = None
+    session_id: str | None = None
+    feature_buffer_status: str = "unknown"
+    feature_buffer_size: int = 0
+    call_signals_count: int = 0
+    put_signals_count: int = 0
+    skip_signals_count: int = 0
+    risk_rejections_count: int = 0
+    authentication_status: str = "UNKNOWN"
+    read_only_market_permission: str = "NOT_GRANTED"
+    practice_wallet_authority: str = "UNKNOWN"
+    local_paper_execution: str = "LOCAL_PAPER_ONLY"
+    genuine_broker_execution: str = "DISABLED"
+    candle_recovery_stage: str = "idle"
+    candle_recovery_attempts: int = 0
+    candle_recovery_max_attempts: int = 0
+    candle_recovery_time_remaining_seconds: float | None = None
+    candle_recovery_backfill_result: str = "none"
+    candle_recovery_last_gap: dict[str, Any] | None = None
+    candle_recovery_duplicates_removed: int = 0
+    candle_recovery_out_of_order_reordered: bool = False
+    candle_rejection_diagnostics: tuple[dict[str, Any], ...] = ()
+    paper_decision_permission: str = "ALLOWED"
+    paper_decision_block_reason: str | None = None
+    outstanding_open_exposure: float = 0.0
+    reserved_open_stake: float = 0.0
+    # Daily-loss disclosure. The configured rule is a realized-loss trigger, not
+    # a hard worst-case exposure cap; these fields make the difference visible.
+    gross_realized_loss: float = 0.0
+    remaining_daily_loss_budget: float = 0.0
+    potential_total_gross_loss: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -101,6 +144,19 @@ class BotStatusSnapshot:
             "last_completed_candle_time": self.last_completed_candle_time,
             "accepted_candles_count": self.accepted_candles_count,
             "reconnection_attempts": self.reconnection_attempts,
+            "reconnect_attempts_total": self.reconnect_attempts_total,
+            "reconnect_requests_total": self.reconnect_requests_total,
+            "reconnect_noops_total": self.reconnect_noops_total,
+            "reconnect_exhaustions_total": self.reconnect_exhaustions_total,
+            "last_reconnect_result": self.last_reconnect_result,
+            "last_reconnect_reason": self.last_reconnect_reason,
+            "account_evidence_source": self.account_evidence_source,
+            "safety_verdict": self.safety_verdict,
+            "safety_block_reason": self.safety_block_reason,
+            "original_rejection_reason": self.original_rejection_reason,
+            "safety_verification_age_seconds": self.safety_verification_age_seconds,
+            "risk_halt_reason": self.risk_halt_reason,
+            "risk_halt_ts": self.risk_halt_ts,
             "prediction_count": self.prediction_count,
             "buffered_prediction_count": self.buffered_prediction_count,
             "paper_trades_count": self.paper_trades_count,
@@ -113,6 +169,38 @@ class BotStatusSnapshot:
             "journal_records_count": self.journal_records_count,
             "unresolved_predictions_count": self.unresolved_predictions_count,
             "directional_accuracy_pct": self.directional_accuracy_pct,
+            "session_id": self.session_id,
+            "feature_buffer_status": self.feature_buffer_status,
+            "feature_buffer_size": self.feature_buffer_size,
+            "call_signals_count": self.call_signals_count,
+            "put_signals_count": self.put_signals_count,
+            "skip_signals_count": self.skip_signals_count,
+            "risk_rejections_count": self.risk_rejections_count,
+            "authentication_status": self.authentication_status,
+            "read_only_market_permission": self.read_only_market_permission,
+            "practice_wallet_authority": self.practice_wallet_authority,
+            "local_paper_execution": self.local_paper_execution,
+            "genuine_broker_execution": self.genuine_broker_execution,
+            "candle_recovery_stage": self.candle_recovery_stage,
+            "candle_recovery_attempts": self.candle_recovery_attempts,
+            "candle_recovery_max_attempts": self.candle_recovery_max_attempts,
+            "candle_recovery_time_remaining_seconds": (self.candle_recovery_time_remaining_seconds),
+            "candle_recovery_backfill_result": self.candle_recovery_backfill_result,
+            "candle_recovery_last_gap": (
+                dict(self.candle_recovery_last_gap)
+                if self.candle_recovery_last_gap is not None
+                else None
+            ),
+            "candle_recovery_duplicates_removed": self.candle_recovery_duplicates_removed,
+            "candle_recovery_out_of_order_reordered": (self.candle_recovery_out_of_order_reordered),
+            "candle_rejection_diagnostics": tuple(self.candle_rejection_diagnostics),
+            "paper_decision_permission": self.paper_decision_permission,
+            "paper_decision_block_reason": self.paper_decision_block_reason,
+            "outstanding_open_exposure": self.outstanding_open_exposure,
+            "reserved_open_stake": self.reserved_open_stake,
+            "gross_realized_loss": self.gross_realized_loss,
+            "remaining_daily_loss_budget": self.remaining_daily_loss_budget,
+            "potential_total_gross_loss": self.potential_total_gross_loss,
         }
 
     @classmethod
@@ -153,6 +241,27 @@ class BotStatusSnapshot:
             last_completed_candle_time=data.get("last_completed_candle_time"),
             accepted_candles_count=int(data.get("accepted_candles_count", 0)),
             reconnection_attempts=int(data.get("reconnection_attempts", 0)),
+            reconnect_attempts_total=int(data.get("reconnect_attempts_total", 0)),
+            reconnect_requests_total=int(data.get("reconnect_requests_total", 0)),
+            reconnect_noops_total=int(data.get("reconnect_noops_total", 0)),
+            reconnect_exhaustions_total=int(data.get("reconnect_exhaustions_total", 0)),
+            last_reconnect_result=str(data.get("last_reconnect_result", "none")),
+            last_reconnect_reason=data.get("last_reconnect_reason"),
+            account_evidence_source=str(
+                data.get("account_evidence_source", "authoritative_broker")
+            ),
+            safety_verdict=data.get("safety_verdict"),
+            safety_block_reason=data.get("safety_block_reason"),
+            original_rejection_reason=data.get("original_rejection_reason"),
+            safety_verification_age_seconds=(
+                float(data["safety_verification_age_seconds"])
+                if data.get("safety_verification_age_seconds") is not None
+                else None
+            ),
+            risk_halt_reason=data.get("risk_halt_reason"),
+            risk_halt_ts=(
+                float(data["risk_halt_ts"]) if data.get("risk_halt_ts") is not None else None
+            ),
             prediction_count=int(data.get("prediction_count", 0)),
             buffered_prediction_count=int(
                 data.get("buffered_prediction_count", data.get("prediction_count", 0))
@@ -175,6 +284,47 @@ class BotStatusSnapshot:
                 if data.get("directional_accuracy_pct") is not None
                 else None
             ),
+            session_id=data.get("session_id"),
+            feature_buffer_status=str(data.get("feature_buffer_status", "unknown")),
+            feature_buffer_size=int(data.get("feature_buffer_size", 0)),
+            call_signals_count=int(data.get("call_signals_count", 0)),
+            put_signals_count=int(data.get("put_signals_count", 0)),
+            skip_signals_count=int(data.get("skip_signals_count", 0)),
+            risk_rejections_count=int(data.get("risk_rejections_count", 0)),
+            authentication_status=str(data.get("authentication_status", "UNKNOWN")),
+            read_only_market_permission=str(data.get("read_only_market_permission", "NOT_GRANTED")),
+            practice_wallet_authority=str(data.get("practice_wallet_authority", "UNKNOWN")),
+            local_paper_execution=str(data.get("local_paper_execution", "LOCAL_PAPER_ONLY")),
+            genuine_broker_execution=str(data.get("genuine_broker_execution", "DISABLED")),
+            candle_recovery_stage=str(data.get("candle_recovery_stage", "idle")),
+            candle_recovery_attempts=int(data.get("candle_recovery_attempts", 0)),
+            candle_recovery_max_attempts=int(data.get("candle_recovery_max_attempts", 0)),
+            candle_recovery_time_remaining_seconds=(
+                float(data["candle_recovery_time_remaining_seconds"])
+                if data.get("candle_recovery_time_remaining_seconds") is not None
+                else None
+            ),
+            candle_recovery_backfill_result=str(
+                data.get("candle_recovery_backfill_result", "none")
+            ),
+            candle_recovery_last_gap=data.get("candle_recovery_last_gap"),
+            candle_recovery_duplicates_removed=int(
+                data.get("candle_recovery_duplicates_removed", 0)
+            ),
+            candle_recovery_out_of_order_reordered=bool(
+                data.get("candle_recovery_out_of_order_reordered")
+            ),
+            candle_rejection_diagnostics=tuple(
+                dict(item) if isinstance(item, dict) else {}
+                for item in data.get("candle_rejection_diagnostics", ())
+            ),
+            paper_decision_permission=str(data.get("paper_decision_permission", "ALLOWED")),
+            paper_decision_block_reason=data.get("paper_decision_block_reason"),
+            outstanding_open_exposure=float(data.get("outstanding_open_exposure", 0.0)),
+            reserved_open_stake=float(data.get("reserved_open_stake", 0.0)),
+            gross_realized_loss=float(data.get("gross_realized_loss", 0.0)),
+            remaining_daily_loss_budget=float(data.get("remaining_daily_loss_budget", 0.0)),
+            potential_total_gross_loss=float(data.get("potential_total_gross_loss", 0.0)),
         )
 
 
@@ -233,6 +383,19 @@ class BotStatusMonitor:
         last_completed_candle_time: str | None = None,
         accepted_candles_count: int = 0,
         reconnection_attempts: int = 0,
+        reconnect_attempts_total: int = 0,
+        reconnect_requests_total: int = 0,
+        reconnect_noops_total: int = 0,
+        reconnect_exhaustions_total: int = 0,
+        last_reconnect_result: str = "none",
+        last_reconnect_reason: str | None = None,
+        account_evidence_source: str = "authoritative_broker",
+        safety_verdict: str | None = None,
+        safety_block_reason: str | None = None,
+        original_rejection_reason: str | None = None,
+        safety_verification_age_seconds: float | None = None,
+        risk_halt_reason: str | None = None,
+        risk_halt_ts: float | None = None,
         prediction_count: int = 0,
         buffered_prediction_count: int = 0,
         paper_trades_count: int = 0,
@@ -246,6 +409,34 @@ class BotStatusMonitor:
         journal_records_count: int = 0,
         unresolved_predictions_count: int = 0,
         directional_accuracy_pct: float | None = None,
+        session_id: str | None = None,
+        feature_buffer_status: str = "unknown",
+        feature_buffer_size: int = 0,
+        call_signals_count: int = 0,
+        put_signals_count: int = 0,
+        skip_signals_count: int = 0,
+        risk_rejections_count: int = 0,
+        authentication_status: str = "UNKNOWN",
+        read_only_market_permission: str = "NOT_GRANTED",
+        practice_wallet_authority: str = "UNKNOWN",
+        local_paper_execution: str = "LOCAL_PAPER_ONLY",
+        genuine_broker_execution: str = "DISABLED",
+        candle_recovery_stage: str = "idle",
+        candle_recovery_attempts: int = 0,
+        candle_recovery_max_attempts: int = 0,
+        candle_recovery_time_remaining_seconds: float | None = None,
+        candle_recovery_backfill_result: str = "none",
+        candle_recovery_last_gap: dict[str, Any] | None = None,
+        candle_recovery_duplicates_removed: int = 0,
+        candle_recovery_out_of_order_reordered: bool = False,
+        candle_rejection_diagnostics: tuple[dict[str, Any], ...] = (),
+        paper_decision_permission: str = "ALLOWED",
+        paper_decision_block_reason: str | None = None,
+        outstanding_open_exposure: float = 0.0,
+        reserved_open_stake: float = 0.0,
+        gross_realized_loss: float = 0.0,
+        remaining_daily_loss_budget: float = 0.0,
+        potential_total_gross_loss: float = 0.0,
     ) -> BotStatusSnapshot:
         """Create an immutable status snapshot for CLI dashboards or monitoring."""
         now = current_ts if current_ts is not None else time.time()
@@ -287,6 +478,19 @@ class BotStatusMonitor:
             last_completed_candle_time=last_completed_candle_time,
             accepted_candles_count=accepted_candles_count,
             reconnection_attempts=reconnection_attempts,
+            reconnect_attempts_total=reconnect_attempts_total,
+            reconnect_requests_total=reconnect_requests_total,
+            reconnect_noops_total=reconnect_noops_total,
+            reconnect_exhaustions_total=reconnect_exhaustions_total,
+            last_reconnect_result=last_reconnect_result,
+            last_reconnect_reason=last_reconnect_reason,
+            account_evidence_source=account_evidence_source,
+            safety_verdict=safety_verdict,
+            safety_block_reason=safety_block_reason,
+            original_rejection_reason=original_rejection_reason,
+            safety_verification_age_seconds=safety_verification_age_seconds,
+            risk_halt_reason=risk_halt_reason,
+            risk_halt_ts=risk_halt_ts,
             prediction_count=prediction_count,
             buffered_prediction_count=buffered_prediction_count,
             paper_trades_count=paper_trades_count,
@@ -299,4 +503,32 @@ class BotStatusMonitor:
             journal_records_count=journal_records_count,
             unresolved_predictions_count=unresolved_predictions_count,
             directional_accuracy_pct=directional_accuracy_pct,
+            session_id=session_id,
+            feature_buffer_status=feature_buffer_status,
+            feature_buffer_size=feature_buffer_size,
+            call_signals_count=call_signals_count,
+            put_signals_count=put_signals_count,
+            skip_signals_count=skip_signals_count,
+            risk_rejections_count=risk_rejections_count,
+            authentication_status=authentication_status,
+            read_only_market_permission=read_only_market_permission,
+            practice_wallet_authority=practice_wallet_authority,
+            local_paper_execution=local_paper_execution,
+            genuine_broker_execution=genuine_broker_execution,
+            candle_recovery_stage=candle_recovery_stage,
+            candle_recovery_attempts=candle_recovery_attempts,
+            candle_recovery_max_attempts=candle_recovery_max_attempts,
+            candle_recovery_time_remaining_seconds=candle_recovery_time_remaining_seconds,
+            candle_recovery_backfill_result=candle_recovery_backfill_result,
+            candle_recovery_last_gap=candle_recovery_last_gap,
+            candle_recovery_duplicates_removed=candle_recovery_duplicates_removed,
+            candle_recovery_out_of_order_reordered=candle_recovery_out_of_order_reordered,
+            candle_rejection_diagnostics=candle_rejection_diagnostics,
+            paper_decision_permission=paper_decision_permission,
+            paper_decision_block_reason=paper_decision_block_reason,
+            outstanding_open_exposure=outstanding_open_exposure,
+            reserved_open_stake=reserved_open_stake,
+            gross_realized_loss=gross_realized_loss,
+            remaining_daily_loss_budget=remaining_daily_loss_budget,
+            potential_total_gross_loss=potential_total_gross_loss,
         )

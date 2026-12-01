@@ -27,6 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import TYPE_CHECKING, Any
 
 from iqoption_research.market_data.collection_engine import (
+    CollectionCheckpoint,
     CollectionProgress,
     CollectionStatus,
     HistoricalCollectionCoordinator,
@@ -37,7 +38,10 @@ from iqoption_research.market_data.sessions import (
     get_market_schedule,
     parse_explicit_utc_datetime,
 )
-from iqoption_research.research.dataset_manager import ResearchDatasetManager
+from iqoption_research.research.dataset_manager import (
+    ResearchDatasetManager,
+    gap_aware_development_eligible,
+)
 
 if TYPE_CHECKING:
     from iqoption_research.desktop.app import Dashboard
@@ -525,14 +529,56 @@ class CollectionCenterPanel:
                 self.combo_jobs.current(0)
                 self._on_job_selected()
 
+    def _apply_selected_job_configuration(self, job_id: str) -> None:
+        """Mirror the selected job's own configuration into the input widgets.
+
+        The selectors must describe the job the operator selected, never the
+        defaults left over from a previous job (a selected M1 job must not keep
+        displaying M5).
+        """
+        ckpt_path = self.coordinator.checkpoints_dir / f"{job_id}.json"
+        if not ckpt_path.is_file():
+            return
+        try:
+            ckpt = CollectionCheckpoint.load(ckpt_path)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"Failed loading job configuration: {exc}")
+            return
+        if ckpt.symbol:
+            self.combo_symbol.set(ckpt.symbol)
+        for value in self.combo_timeframe["values"]:
+            if str(value).strip().startswith(f"{int(ckpt.timeframe_seconds)} "):
+                self.combo_timeframe.set(value)
+                break
+        self.entry_start_utc.delete(0, "end")
+        self.entry_start_utc.insert(
+            0, datetime.fromtimestamp(ckpt.requested_from_ts, UTC).isoformat()
+        )
+        self.entry_end_utc.delete(0, "end")
+        self.entry_end_utc.insert(0, datetime.fromtimestamp(ckpt.requested_to_ts, UTC).isoformat())
+        self._update_casablanca_labels()
+        if ckpt.account_id:
+            for label, account_id in self._accounts_map.items():
+                if account_id == ckpt.account_id:
+                    self.combo_account.set(label)
+                    break
+
     def _on_job_selected(self, _event: Any = None) -> None:
         selected_lbl = self.combo_jobs.get()
         job_id = self._jobs_map.get(selected_lbl)
         if job_id:
             self.current_job_id = job_id
+            report = self._last_verification_report
+            if report is not None and report.get("job_id") != job_id:
+                # A verification report belongs to exactly one job. Selecting a
+                # different job must never leave another job's evidence exportable.
+                self._last_verification_report = None
+                if hasattr(self, "btn_export_report"):
+                    self.btn_export_report.config(state="disabled")
             try:
                 progress = self.coordinator.get_progress(job_id)
                 self._update_progress_display(progress)
+                self._apply_selected_job_configuration(job_id)
                 self._log(f"Selected existing job: {job_id} ({progress.status.value})")
                 if progress.status in (
                     CollectionStatus.CANCELLED,
@@ -757,7 +803,8 @@ class CollectionCenterPanel:
         self.lbl_duplicates.config(text=f"{p.duplicates_detected:,}")
         self.lbl_conflicts.config(text=f"{p.conflicts_quarantined:,}")
         self.lbl_intervals.config(
-            text=f"{p.total_intervals_count - p.current_interval_index} / {p.total_intervals_count}"
+            text=f"{min(p.current_interval_index, p.total_intervals_count)} / "
+            f"{p.total_intervals_count}"
         )
         self.lbl_receipts.config(text=f"{p.receipt_count:,}")
         self.progress_bar["value"] = p.percent_complete
@@ -1194,6 +1241,21 @@ class CollectionCenterPanel:
             self._log(f"Verification of job {job_id} was cancelled by operator.")
             return
 
+        # Gap-aware research snapshot eligibility for PARTIALLY_COLLECTED jobs.
+        # The policy lives in one place so the panel and the backend never drift.
+        if gap_aware_development_eligible(report):
+            if messagebox.askyesno(
+                "Gap-Aware Research Snapshot",
+                "This job has confirmed source gaps and eligible provenance. "
+                "Create a gap-aware development research snapshot?\n\n"
+                "The original collection stays PARTIALLY_COLLECTED. Missing candles "
+                "stay missing and are recorded as gaps; nothing is interpolated.",
+            ):
+                self._start_snapshot_worker(job_id, report, generation)
+            else:
+                self._active_operation = None
+                self._set_controls_state(None)
+            return
         if not report.get("verified"):
             self._active_operation = None
             self._set_controls_state(None)

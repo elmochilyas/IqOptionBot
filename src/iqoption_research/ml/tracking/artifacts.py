@@ -131,6 +131,8 @@ class ModelBundle:
     scaler: StandardScaler | None
     calibrator: ProbabilityCalibrator | None
     metadata: dict[str, Any]
+    manifest_sha256: str = ""
+    bundle_path: str = ""
 
     @property
     def feature_names(self) -> tuple[str, ...]:
@@ -358,8 +360,7 @@ def load_model_bundle(
 ) -> ModelBundle:
     """Verify and load a model bundle, including optional scaler and calibrator."""
     root = Path(directory).resolve()
-    if verify:
-        verify_manifest(root)
+    manifest = verify_manifest(root) if verify else load_manifest(root)
 
     meta_path = root / BUNDLE_METADATA_FILENAME
     if not meta_path.is_file():
@@ -399,4 +400,6 @@ def load_model_bundle(
         scaler=scaler,
         calibrator=calibrator,
         metadata=metadata,
+        manifest_sha256=manifest.digest(),
+        bundle_path=str(root),
     )

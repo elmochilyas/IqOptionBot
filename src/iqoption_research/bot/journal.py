@@ -79,6 +79,15 @@ class JournalRecord:
     trade_block_reason: str | None
     paper_order_id: str | None
     risk_state: str
+    # Backward-compatible detailed audit fields. Older journal lines omit these
+    # and are loaded with ``None`` values without rewriting history.
+    original_rejection_reason: str | None = None
+    safety_verdict: str | None = None
+    safety_block_reason: str | None = None
+    verification_source: str | None = None
+    verification_age_seconds: float | None = None
+    risk_halt_reason: str | None = None
+    risk_halt_ts: float | None = None
     outcome_status: str = PredictionOutcome.PENDING.value
     actual_future_close: float | None = None
     actual_future_return: float | None = None
@@ -97,6 +106,36 @@ class JournalRecord:
     fees: float = 0.0
     idempotency_key: str | None = None
     signal_details: dict[str, Any] = field(default_factory=dict)
+    # Verified model identity and decision policy. These fields are absent from
+    # historical sessions and are added only to newly written records.
+    model_bundle_path: str | None = None
+    model_manifest_sha256: str | None = None
+    effective_call_threshold: float | None = None
+    effective_put_threshold: float | None = None
+    threshold_source: str | None = None
+    calibration_version: str | None = None
+    calibration_abstention_reason: str | None = None
+    # Simulated contract lifecycle evidence. Prices are explicitly research
+    # candle-close simulations, never broker quotes.
+    decision_ts: float | None = None
+    simulated_entry_ts: float | None = None
+    target_candle_to_ts: int | None = None
+    # Simulated contract expiration. Equal to target_candle_to_ts for
+    # candle-boundary contracts; fractional and quote-dependent for
+    # relative-duration contracts. Absent from historical journals.
+    expiry_ts: float | None = None
+    contract_timing_kind: str | None = None
+    entry_price_source: str | None = None
+    settlement_status: str | None = None
+    settlement_candle_to_ts: int | None = None
+    settlement_observation_ts: float | None = None
+    settlement_price_source: str | None = None
+    settlement_outcome: str | None = None
+    timing_deviation_seconds: float | None = None
+    unresolved_settlement_detail: str | None = None
+    payout_assumption: str | None = None
+    broker_quote_claimed: bool | None = None
+    execution_evidence: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert record to a JSON-serializable dictionary."""
@@ -130,6 +169,19 @@ class JournalRecord:
             trade_block_reason=data.get("trade_block_reason"),
             paper_order_id=data.get("paper_order_id"),
             risk_state=str(data.get("risk_state", "unknown")),
+            original_rejection_reason=data.get("original_rejection_reason"),
+            safety_verdict=data.get("safety_verdict"),
+            safety_block_reason=data.get("safety_block_reason"),
+            verification_source=data.get("verification_source"),
+            verification_age_seconds=(
+                float(data["verification_age_seconds"])
+                if data.get("verification_age_seconds") is not None
+                else None
+            ),
+            risk_halt_reason=data.get("risk_halt_reason"),
+            risk_halt_ts=(
+                float(data["risk_halt_ts"]) if data.get("risk_halt_ts") is not None else None
+            ),
             outcome_status=str(data.get("outcome_status", PredictionOutcome.PENDING.value)),
             actual_future_close=(
                 float(data["actual_future_close"])
@@ -160,6 +212,59 @@ class JournalRecord:
             fees=float(data.get("fees", 0.0)),
             idempotency_key=data.get("idempotency_key"),
             signal_details=dict(data.get("signal_details", {})),
+            model_bundle_path=data.get("model_bundle_path"),
+            model_manifest_sha256=data.get("model_manifest_sha256"),
+            effective_call_threshold=(
+                float(data["effective_call_threshold"])
+                if data.get("effective_call_threshold") is not None
+                else None
+            ),
+            effective_put_threshold=(
+                float(data["effective_put_threshold"])
+                if data.get("effective_put_threshold") is not None
+                else None
+            ),
+            threshold_source=data.get("threshold_source"),
+            calibration_version=data.get("calibration_version"),
+            calibration_abstention_reason=data.get("calibration_abstention_reason"),
+            decision_ts=(
+                float(data["decision_ts"]) if data.get("decision_ts") is not None else None
+            ),
+            simulated_entry_ts=(
+                float(data["simulated_entry_ts"])
+                if data.get("simulated_entry_ts") is not None
+                else None
+            ),
+            target_candle_to_ts=(
+                int(data["target_candle_to_ts"])
+                if data.get("target_candle_to_ts") is not None
+                else None
+            ),
+            expiry_ts=(float(data["expiry_ts"]) if data.get("expiry_ts") is not None else None),
+            contract_timing_kind=data.get("contract_timing_kind"),
+            entry_price_source=data.get("entry_price_source"),
+            settlement_status=data.get("settlement_status"),
+            settlement_candle_to_ts=(
+                int(data["settlement_candle_to_ts"])
+                if data.get("settlement_candle_to_ts") is not None
+                else None
+            ),
+            settlement_observation_ts=(
+                float(data["settlement_observation_ts"])
+                if data.get("settlement_observation_ts") is not None
+                else None
+            ),
+            settlement_price_source=data.get("settlement_price_source"),
+            settlement_outcome=data.get("settlement_outcome"),
+            timing_deviation_seconds=(
+                float(data["timing_deviation_seconds"])
+                if data.get("timing_deviation_seconds") is not None
+                else None
+            ),
+            unresolved_settlement_detail=data.get("unresolved_settlement_detail"),
+            payout_assumption=data.get("payout_assumption"),
+            broker_quote_claimed=data.get("broker_quote_claimed"),
+            execution_evidence=dict(data.get("execution_evidence", {})),
         )
 
 
@@ -249,6 +354,13 @@ class PredictionJournal:
         trade_block_reason: str | None,
         paper_order_id: str | None,
         risk_state: str,
+        original_rejection_reason: str | None = None,
+        safety_verdict: str | None = None,
+        safety_block_reason: str | None = None,
+        verification_source: str | None = None,
+        verification_age_seconds: float | None = None,
+        risk_halt_reason: str | None = None,
+        risk_halt_ts: float | None = None,
         horizon_bars: int = 1,
         prediction_ts: str | None = None,
         calibrated_prob_up: float | None = None,
@@ -264,6 +376,13 @@ class PredictionJournal:
         fees: float = 0.0,
         idempotency_key: str | None = None,
         signal_details: dict[str, Any] | None = None,
+        model_bundle_path: str | None = None,
+        model_manifest_sha256: str | None = None,
+        effective_call_threshold: float | None = None,
+        effective_put_threshold: float | None = None,
+        threshold_source: str | None = None,
+        calibration_version: str | None = None,
+        calibration_abstention_reason: str | None = None,
     ) -> JournalRecord:
         """Record an inference event exactly once per completed candle.
 
@@ -306,6 +425,13 @@ class PredictionJournal:
             trade_block_reason=trade_block_reason,
             paper_order_id=paper_order_id,
             risk_state=risk_state,
+            original_rejection_reason=original_rejection_reason,
+            safety_verdict=safety_verdict,
+            safety_block_reason=safety_block_reason,
+            verification_source=verification_source,
+            verification_age_seconds=verification_age_seconds,
+            risk_halt_reason=risk_halt_reason,
+            risk_halt_ts=risk_halt_ts,
             outcome_status=PredictionOutcome.PENDING.value,
             horizon_bars=horizon_bars,
             calibrated_prob_up=prob_up,
@@ -321,6 +447,13 @@ class PredictionJournal:
             fees=fees,
             idempotency_key=idempotency_key,
             signal_details=signal_details or {},
+            model_bundle_path=model_bundle_path,
+            model_manifest_sha256=model_manifest_sha256,
+            effective_call_threshold=effective_call_threshold,
+            effective_put_threshold=effective_put_threshold,
+            threshold_source=threshold_source,
+            calibration_version=calibration_version,
+            calibration_abstention_reason=calibration_abstention_reason,
         )
 
         self._records.append(record)
@@ -401,6 +534,22 @@ class PredictionJournal:
         fees: float | None = None,
         trade_status: str | None = None,
         trade_block_reason: str | None = None,
+        decision_ts: float | None = None,
+        simulated_entry_ts: float | None = None,
+        target_candle_to_ts: int | None = None,
+        expiry_ts: float | None = None,
+        contract_timing_kind: str | None = None,
+        entry_price_source: str | None = None,
+        settlement_status: str | None = None,
+        settlement_candle_to_ts: int | None = None,
+        settlement_observation_ts: float | None = None,
+        settlement_price_source: str | None = None,
+        settlement_outcome: str | None = None,
+        timing_deviation_seconds: float | None = None,
+        unresolved_settlement_detail: str | None = None,
+        payout_assumption: str | None = None,
+        broker_quote_claimed: bool | None = None,
+        execution_evidence: dict[str, Any] | None = None,
     ) -> JournalRecord | None:
         """Update execution and settlement details linked to a given paper_order_id."""
         target_rec: JournalRecord | None = None
@@ -432,6 +581,38 @@ class PredictionJournal:
             target_rec.trade_status = trade_status
         if trade_block_reason is not None:
             target_rec.trade_block_reason = trade_block_reason
+        if decision_ts is not None:
+            target_rec.decision_ts = decision_ts
+        if simulated_entry_ts is not None:
+            target_rec.simulated_entry_ts = simulated_entry_ts
+        if target_candle_to_ts is not None:
+            target_rec.target_candle_to_ts = target_candle_to_ts
+        if expiry_ts is not None:
+            target_rec.expiry_ts = expiry_ts
+        if contract_timing_kind is not None:
+            target_rec.contract_timing_kind = contract_timing_kind
+        if entry_price_source is not None:
+            target_rec.entry_price_source = entry_price_source
+        if settlement_status is not None:
+            target_rec.settlement_status = settlement_status
+        if settlement_candle_to_ts is not None:
+            target_rec.settlement_candle_to_ts = settlement_candle_to_ts
+        if settlement_observation_ts is not None:
+            target_rec.settlement_observation_ts = settlement_observation_ts
+        if settlement_price_source is not None:
+            target_rec.settlement_price_source = settlement_price_source
+        if settlement_outcome is not None:
+            target_rec.settlement_outcome = settlement_outcome
+        if timing_deviation_seconds is not None:
+            target_rec.timing_deviation_seconds = timing_deviation_seconds
+        if unresolved_settlement_detail is not None:
+            target_rec.unresolved_settlement_detail = unresolved_settlement_detail
+        if payout_assumption is not None:
+            target_rec.payout_assumption = payout_assumption
+        if broker_quote_claimed is not None:
+            target_rec.broker_quote_claimed = broker_quote_claimed
+        if execution_evidence:
+            target_rec.execution_evidence.update(execution_evidence)
 
         self._append_to_disk(target_rec)
         return target_rec

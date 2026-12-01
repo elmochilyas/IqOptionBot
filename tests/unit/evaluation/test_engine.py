@@ -58,13 +58,19 @@ def test_paper_trading_engine_halts_on_real_account() -> None:
             is_active=True,
         )
     ]
-    engine.set_account_state(real_profile, real_balances)
+    fixture = generate_synthetic_candles(SyntheticMarketConfig(n_bars=30, seed=55))
+    # Authoritative evidence carries an explicit server verification timestamp.
+    engine.set_account_state(
+        real_profile,
+        real_balances,
+        verification_ts=float(fixture.candles[20].to_ts),
+    )
     engine._active_balance_id = "real_balance_1"
 
-    fixture = generate_synthetic_candles(SyntheticMarketConfig(n_bars=30, seed=55))
-
-    # Process candles: once buffer is ready (bar 21+), engine attempts order and must halt
+    # Process candles: once buffer is ready (bar 21+), engine attempts order and must halt.
+    # Each authoritative verification is freshly observed by the server in this test.
     for candle in fixture.candles:
+        engine._last_verification_ts = float(candle.to_ts)
         engine.process_candle(candle)
 
     # Risk manager must trip kill switch and halt

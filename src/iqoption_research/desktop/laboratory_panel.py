@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING, Any
 
 from iqoption_research.desktop.phase45_panel import Phase45ResearchPanel
 from iqoption_research.ml.data_audit import DataCoverageReport, audit_market_datasets
-from iqoption_research.ml.experiment_plan import build_standard_phase42_experiment_plan
+from iqoption_research.ml.experiment_plan import (
+    ExperimentPlan,
+    build_standard_phase42_experiment_plan,
+)
 from iqoption_research.ml.experiment_runner import ExperimentRunner, ExperimentSuiteSummary
 from iqoption_research.ml.laboratory import (
     ExperimentConfig,
@@ -22,6 +25,13 @@ from iqoption_research.ml.laboratory import (
     ModelLaboratory,
 )
 from iqoption_research.ml.partitions import PartitionManifest
+from iqoption_research.ml.research_engine import (
+    HYPOTHESIS_BY_ID,
+    HYPOTHESIS_REGISTRY,
+    ResearchDecisionReport,
+    build_experiment_plan_for_hypothesis,
+    evaluate_research_decision,
+)
 from iqoption_research.research.dataset_manager import (
     ResearchDatasetManager,
     ResearchDatasetSnapshot,
@@ -46,6 +56,9 @@ class ModelLaboratoryPanel:
         self.candidate_models: list[dict[str, Any]] = []
         self.active_future: Future[Any] | None = None
         self.is_cancelled = False
+        self._staged_plan: ExperimentPlan | None = None
+        self._last_suite_summary: ExperimentSuiteSummary | None = None
+        self._last_decisions: list[tuple[str, ResearchDecisionReport]] = []
 
         # Main Tab Frame
         self.frame = ttk.Frame(notebook, padding=12)
@@ -70,31 +83,36 @@ class ModelLaboratoryPanel:
             foreground="#9c3414",
         ).pack(anchor="w", pady=(2, 0))
 
-        # Sub-Notebook with 3 Tabs: Datasets, Training, Candidate Models
+        # Sub-Notebook with 4-stage Research Workflow + Advanced Phase 43/45
         self.sub_notebook = ttk.Notebook(self.frame)
         self.sub_notebook.pack(fill="both", expand=True, pady=6)
 
-        # Tab 1: Datasets
+        # Tab 1: Research Setup (Datasets & Hypothesis Contract)
         self.dataset_frame = ttk.Frame(self.sub_notebook, padding=10)
-        self.sub_notebook.add(self.dataset_frame, text="Research Datasets")
+        self.sub_notebook.add(self.dataset_frame, text="Research Setup")
         self._build_dataset_tab()
 
-        # Tab 2: Training & Experiments
+        # Tab 2: Experiment Runner
         self.train_frame = ttk.Frame(self.sub_notebook, padding=10)
-        self.sub_notebook.add(self.train_frame, text="Model Training")
+        self.sub_notebook.add(self.train_frame, text="Experiment Runner")
         self._build_train_tab()
 
-        # Tab 3: Candidate Models & Evaluation
+        # Tab 3: Results & Comparison
         self.eval_frame = ttk.Frame(self.sub_notebook, padding=10)
-        self.sub_notebook.add(self.eval_frame, text="Candidate Models & Evaluation")
+        self.sub_notebook.add(self.eval_frame, text="Results & Comparison")
         self._build_eval_tab()
 
-        # Tab 4: Multi-Horizon & Regimes (Phase 43)
+        # Tab 4: Candidate Review
+        self.candidate_review_frame = ttk.Frame(self.sub_notebook, padding=10)
+        self.sub_notebook.add(self.candidate_review_frame, text="Candidate Review")
+        self._build_candidate_review_tab()
+
+        # Tab 5: Multi-Horizon & Regimes (Phase 43)
         self.mh_frame = ttk.Frame(self.sub_notebook, padding=10)
         self.sub_notebook.add(self.mh_frame, text="Multi-Horizon & Regimes (Phase 43)")
         self._build_multi_horizon_tab()
 
-        # Tab 5: Phase 45 Historical Research
+        # Tab 6: Phase 45 Historical Research
         self.phase45_panel = Phase45ResearchPanel(self.dashboard, self.sub_notebook)
 
         # Initial refresh
@@ -134,6 +152,47 @@ class ModelLaboratoryPanel:
         self.snapshot_combo = ttk.Combobox(select_bar, state="readonly", width=55)
         self.snapshot_combo.pack(side="left", padx=(0, 8))
         self.snapshot_combo.bind("<<ComboboxSelected>>", self._on_snapshot_selected)
+
+        # Hypothesis & Bounded Experiment Setup card
+        hyp_frame = ttk.LabelFrame(
+            self.dataset_frame, text="Structured Hypothesis Setup (A-F)", padding=8
+        )
+        hyp_frame.pack(fill="x", pady=(0, 6))
+        h_row = ttk.Frame(hyp_frame)
+        h_row.pack(fill="x", pady=2)
+        ttk.Label(h_row, text="Hypothesis:").pack(side="left", padx=(0, 6))
+        self.hypothesis_combo = ttk.Combobox(
+            h_row,
+            values=[f"{h.hypothesis_id} — {h.title}" for h in HYPOTHESIS_REGISTRY],
+            state="readonly",
+            width=48,
+        )
+        self.hypothesis_combo.current(0)
+        self.hypothesis_combo.pack(side="left", padx=(0, 10))
+        self.hypothesis_combo.bind("<<ComboboxSelected>>", self._on_hypothesis_selected)
+
+        ttk.Label(h_row, text="Horizon:").pack(side="left", padx=(0, 4))
+        self.hypothesis_horizon_combo = ttk.Combobox(
+            h_row, values=["H1 (1 bar / 60s)", "H5 (5 bars / 300s)"], state="readonly", width=18
+        )
+        self.hypothesis_horizon_combo.current(0)
+        self.hypothesis_horizon_combo.pack(side="left", padx=(0, 10))
+
+        ttk.Label(h_row, text="Max Trials:").pack(side="left", padx=(0, 4))
+        self.hypothesis_max_trials = ttk.Entry(h_row, width=5)
+        self.hypothesis_max_trials.insert(0, "4")
+        self.hypothesis_max_trials.pack(side="left", padx=(0, 10))
+
+        self.btn_stage_hypothesis = ttk.Button(
+            h_row, text="Stage Hypothesis Plan", command=self._stage_hypothesis_plan
+        )
+        self.btn_stage_hypothesis.pack(side="left")
+
+        self.hypothesis_summary_label = ttk.Label(
+            hyp_frame, text="", wraplength=1040, justify="left"
+        )
+        self.hypothesis_summary_label.pack(anchor="w", pady=(4, 0))
+        self._on_hypothesis_selected()
 
         # Detail text view
         self.dataset_detail_text = tk.Text(
@@ -257,6 +316,10 @@ class ModelLaboratoryPanel:
             action_bar, text="Run Phase 42 Experiment Suite", command=self.run_experiment_suite
         )
         self.btn_run_suite.pack(side="left", padx=(0, 8))
+        self.btn_run_hypothesis = ttk.Button(
+            action_bar, text="Run Staged Hypothesis Suite", command=self.run_staged_hypothesis_suite
+        )
+        self.btn_run_hypothesis.pack(side="left", padx=(0, 8))
         self.btn_cancel_train = ttk.Button(action_bar, text="Cancel", command=self.cancel_training)
         self.btn_cancel_train.pack(side="left", padx=(0, 8))
         self.btn_cancel_train.state(["disabled"])
@@ -715,6 +778,7 @@ class ModelLaboratoryPanel:
                     f"Execution Authority: {result.execution_authority}\n\n"
                     "NO DEMONSTRATED EDGE. Models frozen for shadow observation only.",
                 )
+                self._update_candidate_review_from_suite(result)
                 self.refresh()
 
         except Exception as exc:  # noqa: BLE001
@@ -1200,3 +1264,147 @@ class ModelLaboratoryPanel:
         )
         messagebox.showwarning("Phase 43 Trials Inspection-Only", guidance)
         self._write_text(self.mh_log_text, f"{guidance}\n")
+
+    def _build_candidate_review_tab(self) -> None:
+        ttk.Label(
+            self.candidate_review_frame,
+            text=(
+                "Candidate Review & Research Decision Engine — "
+                "NO_DEMONSTRATED_EDGE · Genuine Execution DISABLED · Authority NONE"
+            ),
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+
+        self.candidate_review_text = tk.Text(
+            self.candidate_review_frame,
+            wrap="word",
+            font=("Consolas", 10),
+            relief="flat",
+            padx=12,
+            pady=10,
+        )
+        scroll = ttk.Scrollbar(
+            self.candidate_review_frame,
+            orient="vertical",
+            command=self.candidate_review_text.yview,
+        )
+        self.candidate_review_text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.candidate_review_text.pack(fill="both", expand=True)
+        self._write_text(
+            self.candidate_review_text,
+            "No hypothesis suite executed in this session yet.\n\n"
+            "Workflow:\n"
+            "1. Research Setup: Select a registered development dataset and hypothesis (A-F).\n"
+            "2. Click 'Stage Hypothesis Plan' to review bounds and baselines.\n"
+            "3. Experiment Runner: Click 'Run Staged Hypothesis Suite' (offline only).\n"
+            "4. Candidate Review: Inspect pass/fail gate checklist and Research Decision.\n\n"
+            "Development candidates remain ineligible for broker execution (Authority: NONE).",
+        )
+
+    def _on_hypothesis_selected(self, _event: object = None) -> None:
+        raw = self.hypothesis_combo.get()
+        hyp_id = raw.split(" — ", 1)[0].strip()
+        spec = HYPOTHESIS_BY_ID.get(hyp_id)
+        if spec is None:
+            return
+        self.hypothesis_summary_label.configure(
+            text=(
+                f"Behavior: {spec.market_behavior}\n"
+                f"Prior Evidence: {spec.prior_evidence_note}  |  "
+                f"New Evidence Justification: {spec.new_evidence_justification}\n"
+                f"Baseline: {spec.baseline_comparison}  |  Limitations: {spec.limitations}"
+            )
+        )
+
+    def _stage_hypothesis_plan(self) -> ExperimentPlan | None:
+        raw = self.hypothesis_combo.get()
+        hyp_id = raw.split(" — ", 1)[0].strip()
+        horizon = 5 if "H5" in self.hypothesis_horizon_combo.get() else 1
+        try:
+            max_trials = max(1, min(10, int(self.hypothesis_max_trials.get().strip())))
+        except ValueError:
+            max_trials = 4
+        plan = build_experiment_plan_for_hypothesis(
+            hyp_id, horizon_bars=horizon, max_trials=max_trials
+        )
+        self._staged_plan = plan
+        self.sub_notebook.select(1)
+        self.train_status_label.configure(
+            text=f"Staged {plan.plan_id} ({len(plan.trials)} bounded trials, H{horizon})."
+        )
+        self._append_log(
+            self.train_log_text,
+            f"\n[STAGED] {plan.plan_id}: {plan.description}\n"
+            + "\n".join(f"  - {t.trial_id} ({t.model_family})" for t in plan.trials)
+            + "\n",
+        )
+        return plan
+
+    def run_staged_hypothesis_suite(self) -> None:
+        if self.active_future is not None and not self.active_future.done():
+            messagebox.showwarning("Busy", "Another laboratory task is currently running.")
+            return
+        plan = self._staged_plan or self._stage_hypothesis_plan()
+        if plan is None:
+            return
+        snap_id = self.train_snapshot_combo.get() or self.snapshot_combo.get()
+        if not snap_id:
+            messagebox.showwarning("No Dataset", "Select a registered development dataset first.")
+            return
+
+        self.is_cancelled = False
+        self.btn_start_train.state(["disabled"])
+        self.btn_run_suite.state(["disabled"])
+        self.btn_cancel_train.state(["!disabled"])
+        self.train_progress["value"] = 0
+        self.train_status_label.configure(text=f"Running staged hypothesis plan: {plan.plan_id}...")
+
+        def _report_progress(idx: int, total: int, tid: str) -> None:
+            def _update() -> None:
+                self.train_progress.configure(value=(idx / max(1, total)) * 100.0)
+                self.train_status_label.configure(text=f"Running {idx}/{total}: {tid}")
+
+            self.frame.after(0, _update)
+
+        def _bg() -> ExperimentSuiteSummary:
+            runner = ExperimentRunner(self.root)
+            return runner.run_suite(
+                snapshot_id=snap_id,
+                plan=plan,
+                progress_callback=_report_progress,
+                cancel_check=lambda: self.is_cancelled,
+            )
+
+        self.active_future = self.dashboard.executor.submit(_bg)
+
+    def _update_candidate_review_from_suite(self, summary: ExperimentSuiteSummary) -> None:
+        self._last_suite_summary = summary
+        decisions: list[tuple[str, ResearchDecisionReport]] = []
+        lines = [
+            f"CANDIDATE REVIEW — SUITE {summary.suite_id}",
+            f"Snapshot: {summary.snapshot_id}  |  Partition: {summary.partition_manifest_id}",
+            f"Completed Trials: {summary.completed_trials}/{summary.total_trials}  |  "
+            f"Global Disposition: {summary.global_disposition}  |  Authority: NONE",
+            "=" * 75,
+            "",
+        ]
+        for rep in summary.reports:
+            dec = evaluate_research_decision(rep)
+            decisions.append((rep.trial_id, dec))
+            lines.append(
+                f"Trial: {rep.trial_id} ({rep.model_family}) -> DECISION: {dec.decision.value}"
+            )
+            lines.append(
+                f"  Acc={rep.pooled_decisive_accuracy} | Brier={rep.pooled_brier_score:.4f} | "
+                f"ECE={rep.pooled_ece:.4f} | EV@0.85={rep.hypothetical_expectancy_85} | "
+                f"Accepted={rep.total_selected_samples}"
+            )
+            for gate, passed in dec.gate_results.items():
+                lines.append(f"    [{'PASS' if passed else 'FAIL'}] {gate}")
+            for reason in dec.reasons:
+                lines.append(f"    Reason: {reason}")
+            lines.append("")
+
+        self._last_decisions = decisions
+        self._write_text(self.candidate_review_text, "\n".join(lines))

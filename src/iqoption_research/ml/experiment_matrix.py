@@ -395,6 +395,15 @@ class ExperimentRunnerV3:
 
         preflight_report = None
         if enforce_development_partition:
+            from iqoption_research.research.reservations import assert_development_snapshot_allowed
+
+            assert_development_snapshot_allowed(
+                self.repo_root,
+                from_ts=candles[0].from_ts,
+                to_ts=candles[-1].to_ts,
+                purpose="DEVELOPMENT",
+                snapshot_id=dataset_id,
+            )
             preflight_report = validate_development_population_preflight(
                 candles,
                 contract=contract,

@@ -738,6 +738,7 @@ class ResearchDatasetManager:
         snapshot_id: str | None = None,
         max_gap_minutes: int = 10,
         gap_aware_development: bool = False,
+        purpose: str = "DEVELOPMENT",
     ) -> ResearchDatasetSnapshot:
         """Merge, deduplicate, conflict-quarantine, and snapshot eligible research data.
 
@@ -976,6 +977,16 @@ class ResearchDatasetManager:
                 "No valid non-conflicting candles remained after deduplication and quarantine"
             )
 
+        from iqoption_research.research.reservations import assert_development_snapshot_allowed
+
+        assert_development_snapshot_allowed(
+            self.root,
+            from_ts=retained_candles[0].from_ts,
+            to_ts=retained_candles[-1].to_ts,
+            purpose=purpose,
+            snapshot_id=snapshot_id,
+        )
+
         # 4. Gap and Market Closure Analysis
         scheduled_closures: list[GapRecord] = []
         unscheduled_gaps: list[GapRecord] = []
@@ -1148,6 +1159,7 @@ class ResearchDatasetManager:
         split_edges: tuple[float, float, float, float] = (0.60, 0.75, 0.85, 1.0),
         embargo_bars: int = 1,
         output_dir: Path | None = None,
+        purpose: str = "DEVELOPMENT",
     ) -> dict[str, Any]:
         """Derive an eligible development partition manifest from a frozen snapshot.
 
@@ -1172,6 +1184,15 @@ class ResearchDatasetManager:
             raise DatasetIntegrityError(f"Snapshot integrity verification failed: {snapshot_id}")
 
         manifest = snapshot.manifest
+        from iqoption_research.research.reservations import assert_development_snapshot_allowed
+
+        assert_development_snapshot_allowed(
+            self.root,
+            from_ts=manifest.from_ts,
+            to_ts=manifest.to_ts,
+            purpose=purpose,
+            snapshot_id=snapshot_id,
+        )
         manifest_json = json.loads(snapshot.manifest_path.read_text(encoding="utf-8"))
         excluded_boundaries: dict[str, list[int]] = {}
         for record in manifest.source_files:

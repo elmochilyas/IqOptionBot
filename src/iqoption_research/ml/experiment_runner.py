@@ -267,6 +267,16 @@ class ExperimentRunner:
             sid = target_snap.manifest.snapshot_id
             raise ValueError(f"Snapshot '{sid}' failed cryptographic integrity check.")
 
+        from iqoption_research.research.reservations import assert_development_snapshot_allowed
+
+        assert_development_snapshot_allowed(
+            self.dataset_manager.root,
+            from_ts=target_snap.manifest.from_ts,
+            to_ts=target_snap.manifest.to_ts,
+            purpose="DEVELOPMENT",
+            snapshot_id=target_snap.manifest.snapshot_id,
+        )
+
         all_candles = target_snap.load_candles()
 
         # 2. Build and verify 4-way chronological partition manifest

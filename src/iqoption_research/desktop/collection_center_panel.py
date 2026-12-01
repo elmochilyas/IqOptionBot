@@ -384,6 +384,49 @@ class CollectionCenterPanel:
         )
         self.btn_bounded_probes.pack(side="left")
 
+        # 9. Milestone 5A High-Resolution Diagnostics
+        ttk.Label(cfg_frame, text="High-Res Diagnostics:").grid(
+            row=11, column=0, sticky="w", pady=4
+        )
+        hr_frame = ttk.Frame(cfg_frame)
+        hr_frame.grid(row=11, column=1, sticky="ew", pady=4, padx=4)
+        self.combo_hr_asset = ttk.Combobox(
+            hr_frame,
+            values=["EURUSD (1)", "EURUSD_OP (1861)", "Both (1 & 1861)"],
+            state="readonly",
+            width=18,
+        )
+        self.combo_hr_asset.current(2)
+        self.combo_hr_asset.pack(side="left", padx=(0, 6))
+        self.btn_hr_probe = ttk.Button(
+            hr_frame,
+            text="Probe Historical Resolutions",
+            command=self._probe_high_res_resolutions,
+            width=24,
+        )
+        self.btn_hr_probe.pack(side="left", padx=(0, 4))
+        self.btn_hr_live = ttk.Button(
+            hr_frame,
+            text="Observe Live Candle Updates",
+            command=self._observe_live_candle_updates,
+            width=24,
+        )
+        self.btn_hr_live.pack(side="left", padx=(0, 4))
+        self.btn_hr_view = ttk.Button(
+            hr_frame,
+            text="View Diagnostic Evidence",
+            command=self._view_high_res_evidence,
+            width=22,
+        )
+        self.btn_hr_view.pack(side="left", padx=(0, 4))
+        self.btn_hr_export = ttk.Button(
+            hr_frame,
+            text="Export Evidence",
+            command=self._export_high_res_evidence,
+            width=15,
+        )
+        self.btn_hr_export.pack(side="left")
+
     def _make_preset_handler(self, days: int) -> Callable[[], None]:
         return lambda: self._apply_preset(days)
 
@@ -1582,6 +1625,225 @@ class CollectionCenterPanel:
                 self._dispatch_to_ui(lambda: self._log(f"Bounded probes failed: {err}"))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _selected_hr_active_ids(self) -> tuple[int, ...]:
+        val = self.combo_hr_asset.get() if hasattr(self, "combo_hr_asset") else "Both (1 & 1861)"
+        if "1861" in val and "Both" not in val:
+            return (1861,)
+        if "(1)" in val and "Both" not in val:
+            return (1,)
+        return (1, 1861)
+
+    def _probe_high_res_resolutions(self) -> None:
+        """Operator-initiated bounded sub-minute historical resolution probes (1s..60s, <=20 bars)."""
+        selected_account_label = self.combo_account.get()
+        selected_account_id = self._accounts_map.get(selected_account_label)
+        if not selected_account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Select an authorized vault account before probing high-resolution candles.",
+            )
+            return
+        aids = self._selected_hr_active_ids()
+        recent_end = int(datetime.now(UTC).timestamp()) - 120
+        older_end = recent_end - 86400
+        if not messagebox.askyesno(
+            "Confirm High-Res Historical Probes",
+            f"Run read-only bounded (<=20 bars) probes for resolutions (1s, 5s, 10s, 15s, 30s, 60s) "
+            f"on active_ids={aids}?\nNo bulk collection, no orders, no balance switching.",
+        ):
+            return
+
+        self._cancel_requested = False
+        self._set_controls_state("collection")
+        self._log(f"Starting high-res historical probes for active_ids={aids}...")
+
+        def _worker() -> None:
+            import asyncio
+
+            from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+            from iqoption_research.market_data.high_res_diagnostics import (
+                run_high_res_historical_probes,
+                save_high_res_evidence,
+            )
+
+            async def _run() -> tuple[dict[str, Any], Path]:
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True, account_id=selected_account_id
+                )
+                try:
+                    res = await run_high_res_historical_probes(
+                        client,
+                        recent_end_ts=recent_end,
+                        older_end_ts=older_end,
+                        active_ids=aids,
+                        count=20,
+                        progress_cb=lambda s, t, msg: self._dispatch_to_ui(
+                            lambda _s=s, _t=t, _m=msg: self._log(f"  [{_s}/{_t}] {_m}")
+                        ),
+                        cancel_check=lambda: self._cancel_requested,
+                    )
+                    out = save_high_res_evidence(
+                        self.coordinator.repo_root, res, prefix="hist_res_probe"
+                    )
+                    return res, out
+                finally:
+                    await cleanup()
+
+            try:
+                res, out_path = asyncio.run(_run())
+
+                def _done() -> None:
+                    self._set_controls_state("idle")
+                    self._log(f"High-res historical probe status={res['status']} -> {out_path}")
+                    for r in res.get("results", []):
+                        self._log(
+                            f"  {r['symbol']} ({r['requested_active_id']}) {r['requested_timeframe_seconds']}s "
+                            f"[{r.get('window', '')}]: {r['broker_status']} | count={r['returned_count']} | "
+                            f"genuine_ba={r.get('genuine_bid_ask_count', 0)}"
+                        )
+
+                self._dispatch_to_ui(_done)
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+                err_type = type(exc).__name__
+                self._dispatch_to_ui(
+                    lambda: (
+                        self._set_controls_state("idle"),
+                        self._log(f"High-res probe failed: {err_type}: {err}"),
+                        messagebox.showerror("High-Res Probe Error", err),
+                    )
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _observe_live_candle_updates(self) -> None:
+        """Operator-initiated 5-minute passive live candle-generated observation."""
+        selected_account_label = self.combo_account.get()
+        selected_account_id = self._accounts_map.get(selected_account_label)
+        if not selected_account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Select an authorized vault account before observing live candle updates.",
+            )
+            return
+        aid = self._selected_hr_active_ids()[0]
+        if not messagebox.askyesno(
+            "Confirm 5-Minute Live Observation",
+            f"Passively observe live M1 candle-generated updates for active_id={aid} for 300s?\n"
+            "Click Stop / Pause anytime to end early. Zero orders, zero trading.",
+        ):
+            return
+
+        self._cancel_requested = False
+        self._set_controls_state("collection")
+        self._log(f"Starting 300s passive live candle-generated observation (active_id={aid})...")
+
+        def _worker() -> None:
+            import asyncio
+
+            from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+            from iqoption_research.market_data.high_res_diagnostics import (
+                DEFAULT_LIVE_OBSERVATION_SECONDS,
+                observe_live_candle_updates,
+                save_high_res_evidence,
+            )
+
+            async def _run() -> tuple[dict[str, Any], Path]:
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True, account_id=selected_account_id
+                )
+                try:
+                    res = await observe_live_candle_updates(
+                        client,
+                        active_id=aid,
+                        size=60,
+                        duration_seconds=DEFAULT_LIVE_OBSERVATION_SECONDS,
+                        progress_cb=lambda el, tot, msg: self._dispatch_to_ui(
+                            lambda _el=el, _tot=tot, _m=msg: self.lbl_status_badge.config(
+                                text=f"LIVE OBS {_el}/{_tot}s"
+                            )
+                        ),
+                        cancel_check=lambda: self._cancel_requested,
+                    )
+                    out = save_high_res_evidence(
+                        self.coordinator.repo_root, res, prefix="live_candle_obs"
+                    )
+                    return res, out
+                finally:
+                    await cleanup()
+
+            try:
+                res, out_path = asyncio.run(_run())
+
+                def _done() -> None:
+                    self._set_controls_state("idle")
+                    self._log(
+                        f"Live observation {res['status']}: updates={res['total_updates']} | "
+                        f"partial={res['partial_updates_count']} | completed={res['completed_updates_count']} | "
+                        f"price_changes={res['price_change_updates_count']} | "
+                        f"genuine_bid_ask={res['genuine_bid_ask_updates_count']} -> {out_path}"
+                    )
+
+                self._dispatch_to_ui(_done)
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+                err_type = type(exc).__name__
+                self._dispatch_to_ui(
+                    lambda: (
+                        self._set_controls_state("idle"),
+                        self._log(f"Live observation failed: {err_type}: {err}"),
+                        messagebox.showerror("Live Observation Error", err),
+                    )
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _latest_high_res_evidence_file(self) -> Path | None:
+        from iqoption_research.market_data.high_res_diagnostics import DEFAULT_HIGH_RES_EVIDENCE_DIR
+
+        base = self.coordinator.repo_root / DEFAULT_HIGH_RES_EVIDENCE_DIR
+        if not base.is_dir():
+            return None
+        files = sorted(base.glob("*.json"), reverse=True)
+        return files[0] if files else None
+
+    def _view_high_res_evidence(self) -> None:
+        latest = self._latest_high_res_evidence_file()
+        if latest is None:
+            messagebox.showinfo(
+                "No Diagnostic Evidence",
+                "No high-resolution diagnostic files found under data/discovery_evidence/high_resolution/.",
+            )
+            return
+        win = tk.Toplevel(self)
+        win.title(f"High-Res Diagnostic Evidence — {latest.name}")
+        win.geometry("760x520")
+        txt = tk.Text(win, wrap="word", font=("Consolas", 9))
+        txt.pack(fill="both", expand=True)
+        txt.insert("1.0", latest.read_text(encoding="utf-8"))
+        txt.configure(state="disabled")
+
+    def _export_high_res_evidence(self) -> None:
+        from tkinter import filedialog
+
+        latest = self._latest_high_res_evidence_file()
+        if latest is None:
+            messagebox.showinfo(
+                "No Diagnostic Evidence",
+                "No high-resolution diagnostic files found to export.",
+            )
+            return
+        dest = filedialog.asksaveasfilename(
+            defaultextension=".json",
+            initialfile=latest.name,
+            filetypes=[("JSON files", "*.json")],
+        )
+        if not dest:
+            return
+        Path(dest).write_text(latest.read_text(encoding="utf-8"), encoding="utf-8")
+        self._log(f"Exported high-res evidence to: {dest}")
+        messagebox.showinfo("Evidence Exported", f"Exported to:\n{dest}")
 
     def _on_collection_progress(
         self, prog: CollectionProgress, generation: int, job_id: str

@@ -11,12 +11,17 @@ from tkinter import messagebox, ttk
 from typing import TYPE_CHECKING, Any
 
 from iqoption_research.auth.vault import WindowsCredentialVault
+from iqoption_research.market_data.collection_engine import collection_center_summary_text
+from iqoption_research.market_data.collection_policy import (
+    CONTINUOUS_POLICY,
+    LEGACY_POLICY,
+)
 from iqoption_research.market_data.extended import (
-    DURATIONS,
     MarketCloseBeforeDeadlineError,
     ScheduledMarketClosure,
 )
 from iqoption_research.market_data.extended_store import library
+from iqoption_research.research.dataset_manager import ResearchDatasetManager
 
 if TYPE_CHECKING:
     from iqoption_research.desktop.app import Dashboard
@@ -41,15 +46,24 @@ class AccountSelection:
 
 
 class WorkstationPanels:
-    def __init__(self, dashboard: Dashboard, notebook: ttk.Notebook) -> None:
+    def __init__(
+        self,
+        dashboard: Dashboard,
+        notebook: ttk.Notebook,
+        *,
+        account_notebook: ttk.Notebook | None = None,
+        collector_notebook: ttk.Notebook | None = None,
+    ) -> None:
         self.dashboard = dashboard
         self.selection = AccountSelection()
         self.future: Future[dict[str, Any]] | None = None
         self.loaded = False
         self.rows: list[dict[str, Any]] = []
         self.message = "Loading secure account metadata; no broker connection…"
-        self.account_frame = ttk.Frame(notebook, padding=16)
-        notebook.add(self.account_frame, text="Accounts")
+        acct_host = account_notebook or notebook
+        coll_host = collector_notebook or notebook
+        self.account_frame = ttk.Frame(acct_host, padding=16)
+        acct_host.add(self.account_frame, text="Accounts")
         self.account_status = ttk.Label(self.account_frame, text=self.message, wraplength=1000)
         self.account_status.pack(anchor="w", pady=6)
         self.account_list = ttk.Combobox(self.account_frame, state="readonly", width=68)
@@ -90,31 +104,48 @@ class WorkstationPanels:
         )
         self.account_connection.pack(anchor="w", pady=8)
 
-        collector = ttk.Frame(notebook, padding=16)
-        notebook.add(collector, text="Market Collector")
+        collector = ttk.Frame(coll_host, padding=16)
+        self.collector_frame = collector
+        coll_host.add(collector, text="Continuous Live Collection")
         ttk.Label(
             collector,
-            text="Extended Collection · regular EURUSD · M1",
+            text="Continuous Live Collection · regular EURUSD · M1",
             font=("Segoe UI", 14, "bold"),
         ).pack(anchor="w")
         ttk.Label(
             collector,
             wraplength=1000,
             text=(
-                "Collection data supports future research. It creates no model predictions and "
-                "never increases the Phase 38 pilot count. No automatic restart or relogin."
+                "Read-only sustained collection. Supports 30m-24h or Until manually stopped under "
+                "the Continuous Policy, or legacy Phase 38 (<=120m). Requires explicit Start; "
+                "no automatic restart after manual Stop."
             ),
         ).pack(anchor="w", pady=8)
         bar = ttk.Frame(collector)
         bar.pack(anchor="w", pady=8)
-        ttk.Label(bar, text="Duration (minutes)").pack(side="left", padx=(0, 8))
-        self.duration = ttk.Combobox(
-            bar, values=[str(x) for x in DURATIONS], state="readonly", width=8
+        ttk.Label(bar, text="Policy").pack(side="left", padx=(0, 6))
+        self.policy_var = tk.StringVar(value="Continuous Read-Only")
+        self.policy_combo = ttk.Combobox(
+            bar,
+            textvariable=self.policy_var,
+            values=["Continuous Read-Only", "Legacy Phase 38 (<=120m)"],
+            state="readonly",
+            width=24,
         )
-        self.duration.set("60")
-        self.duration.pack(side="left")
+        self.policy_combo.pack(side="left", padx=(0, 12))
+        self.policy_combo.bind("<<ComboboxSelected>>", self._on_policy_change)
+        ttk.Label(bar, text="Duration").pack(side="left", padx=(0, 6))
+        self.duration = ttk.Combobox(
+            bar, values=list(CONTINUOUS_POLICY.choices()), state="readonly", width=20
+        )
+        self.duration.set("240 min")
+        self.duration.pack(side="left", padx=(0, 12))
+        ttk.Label(bar, text="Eligible Target (opt)").pack(side="left", padx=(0, 6))
+        self.target_candles = ttk.Entry(bar, width=10)
+        self.target_candles.insert(0, "25000")
+        self.target_candles.pack(side="left", padx=(0, 12))
         self.start_button = ttk.Button(bar, text="Start Collection", command=self.start_collection)
-        self.start_button.pack(side="left", padx=12)
+        self.start_button.pack(side="left", padx=(0, 8))
         self.stop_button = ttk.Button(bar, text="Stop Collection", command=dashboard.stop)
         self.stop_button.pack(side="left")
         self.collector_status = ttk.Label(collector, wraplength=1050, justify="left")
@@ -129,6 +160,15 @@ class WorkstationPanels:
             or self.future is not None
             or self.dashboard.closing
         )
+
+    def _on_policy_change(self, _event: object = None) -> None:
+        policy = (
+            CONTINUOUS_POLICY if self.policy_var.get() == "Continuous Read-Only" else LEGACY_POLICY
+        )
+        choices = list(policy.choices())
+        self.duration.configure(values=choices)
+        if self.duration.get() not in choices:
+            self.duration.set(choices[0])
 
     def _read(self, action: str = "read", selected: str | None = None) -> dict[str, Any]:
         try:
@@ -150,6 +190,11 @@ class WorkstationPanels:
             "remembered": remembered,
             "message": message,
             "library": library(self.dashboard.root),
+            "historical_library": collection_center_summary_text(self.dashboard.root),
+            "snapshots": "\n".join(
+                f"{s.manifest.snapshot_id}: {s.manifest.total_candles:,} candles"
+                for s in ResearchDatasetManager(self.dashboard.root).list_snapshots()
+            ),
         }
 
     def refresh(self) -> None:
@@ -287,12 +332,18 @@ class WorkstationPanels:
                 self.loaded = True
                 self.dashboard.write(
                     self.library_text,
-                    "COLLECTION DATA — not predictions\n\n"
+                    "OBSERVATION SESSION LIBRARY — not historical catalog or predictions\n\n"
                     + (
                         "\n\n".join(self.library_summary(row) for row in self.rows)
                         if self.rows
                         else "No collection sessions yet. No broker connection was opened."
-                    ),
+                    )
+                    + "\n\n"
+                    + result.get("historical_library", "")
+                    + "\n\nIMMUTABLE RESEARCH SNAPSHOTS\n"
+                    + result.get("snapshots", "")
+                    + "\n\nModel Laboratory → Refresh → Prepare Research Snapshot. "
+                    "Only eligible sources are merged; this does not authorize training.",
                 )
                 if self.dashboard.snapshot is not None:
                     self.dashboard.render()
@@ -343,7 +394,7 @@ class WorkstationPanels:
         self.dashboard.system_status.configure(
             text=(
                 f"Account: {selected} · {connection} · "
-                f"Collection library: {total} candles (separate from Phase 38 predictions)"
+                f"Observation library: {total} candles (historical jobs and snapshots: Data Library)"
             )
         )
 

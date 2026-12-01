@@ -71,6 +71,21 @@ Slots use the registered schedule and `Africa/Casablanca` from installed IANA
 timezone data, including its date-specific UTC offset. No fixed Morocco offset is
 assumed. Friday's remaining slots and subsequent weekdays appear in Registered slots.
 
+## Startup provenance and failure isolation
+
+Outcome candles are promoted only when their Parquet file, sidecar checksum and
+durable `AUTHENTIC_BROKER_COLLECTION` receipt agree. A schema-2 receipt must match
+the bound repository path, symbol, timeframe, interval, OHLC boundaries, canonical
+content digest and legacy raw-payload digest. The catalog remains supplementary;
+an absent or empty catalog never relaxes these checks. Unrelated receipts for other
+timeframes or paths cannot promote or block M1 outcomes.
+
+If verification or preflight fails, the dashboard renders an explicit blocked
+state in Overview and the audit tabs instead of a blank page. It preserves the
+original exception and an actionable recovery instruction, disables observation
+start, and leaves unaffected tabs, diagnostics and Desktop Shadow status usable.
+No candle, receipt, validation rule or fail-closed decision is bypassed.
+
 ## Process lifetime and limitations
 
 - A named Windows mutex prevents two dashboards for the same checkout. Rapid clicks
@@ -110,7 +125,83 @@ existing Phase 8 secure-authentication suite.
 
 ![Actual offline dashboard](images/research-desktop.png)
 
-## Validation recorded on Windows
+## Read-only desktop shadow validation (prospective)
+
+The optional `iqoption_research.desktop_observation` sidecar can observe the official
+IQ Option desktop window without clicking, focusing, moving, or changing it. It is
+**not** an execution adapter: no `ProductType`, account, wallet, deposit, HAUT/BAS,
+order, or broker-protection behavior was added or changed.
+
+Install the optional Windows dependencies with `.venv\Scripts\python.exe -m pip install
+-e ".[desktop-observation]"` only on the supervised Windows workstation. The default
+dashboard and bot commands stay unchanged. To opt in, set
+`IQRESEARCH_DESKTOP_SHADOW=1` before starting either command, or add
+`--desktop-shadow` to `iqresearch bot run`. Without the opt-in, observation is a
+stopped `NullAdapter`; snapshots report `UNAVAILABLE` and no capture occurs.
+
+Evidence is written to independent JSONL files under `data/desktop_observation/`:
+`observation_snapshots.jsonl`, `paper_decisions.jsonl`, and
+`shadow_comparisons.jsonl`. Only normalized fields are stored. Screenshots, raw OCR
+text, credentials, account identifiers, and machine identifiers are never journaled.
+The sanitized `calibration.json` was reviewed before transfer and contains only field
+rectangles, exact window size, and DPI. It is valid only for that exact layout;
+recalibration is required after any size, DPI, or layout change.
+
+Capture and OCR run on a dedicated daemon worker. Native WGC callbacks, HWND process
+identity, exact layout/DPI checks and PoC ROI preprocessing are retained. Account mode uses
+the calibrated balance ROI colour with the reference orange/green HSV thresholds, now
+requiring fresh agreeing frames (at least two within the bounded window); conflicting,
+stale or insufficient frames remain UNKNOWN. A failed or STOP-interrupted capture
+invalidates previously accumulated account evidence. PAPER decisions are captured by a
+transparent `EngineStepResult` observer that returns the original result object and
+swallows sidecar failures. The dashboard's **Shadow Evaluation → Prospective
+Observation → Desktop Shadow** section only reads the cached snapshot in `tick()`;
+it never performs capture or OCR on the UI thread.
+
+A `MATCH` requires genuine, fresh, identity-verified, safe evidence plus agreement
+on every essential field. Missing direction/OTC/instrument evidence produces
+`AMBIGUOUS`; stale, future-dated, conflicting, or unidentifiable evidence produces
+`REJECTED`. The current Windows adapter deliberately leaves selected direction as
+`UNKNOWN`, so live comparisons remain `AMBIGUOUS` until a separately validated
+direction-reading calibration exists. Visible UI agreement is never proof of order
+execution, broker-side routing, wallet isolation, or verified settlement. Offline
+tests use injected frames and are labelled `INJECTED_FRAME_UNVERIFIED`; they are not
+genuine Windows observation.
+
+The four scopes are kept separate: the intended direction comes only from the existing PAPER AI decision; a desktop MATCH on setup fields only means observable compatibility; direction selection, broker routing, wallet isolation and settlement remain unverified execution-specific fields; and full decision verification is not available from passive observation and is never claimed. Compatible asset, instrument, amount, expiration or payout evidence must not be reported as proof of execution.
+
+Native read-only checks on 2026-11-29 captured genuine DEMO observations with
+EURUSD OTC / BLITZ, balance 10,930.00, investment 10,008.00, expiration 30 seconds,
+and observed/calculated payout 98%. These are observed values, not intended stakes.
+The window was in the background: safety remained WARNING and shadow comparisons
+must reject it. The worker produced a snapshot aged approximately 1.1 seconds;
+a temporary STOP file immediately rejected the cached state and shutdown completed.
+No focus activation, clicks, orders, account changes or credentials were involved.
+
+Run a one-shot passive diagnostic from the repository root:
+
+```powershell
+.venv\Scripts\python.exe -m iqoption_research.desktop_observation
+```
+
+The diagnostic repeats read-only captures until account agreement is reached (or a short bounded attempt limit expires) and prints normalized state; each frame is appended to the sidecar journal. Passive panel
+OPEN/CLOSED/UNKNOWN detection reuses the reference geometry thresholds and OCR
+corroboration. It does not claim a new automated open/close validation. The original
+supervised interaction diagnostic remains in the unchanged reference project.
+Unknown direction stays AMBIGUOUS; background, stale, REAL, STOP, invalid numeric
+and conflicting states cannot MATCH. Genuine execution has no sidecar implementation.
+
+To stop observation immediately (PAPER continues independently):
+
+```powershell
+New-Item -ItemType Directory -Force data/desktop_observation
+New-Item -ItemType File -Force data/desktop_observation/STOP
+```
+
+Remove STOP manually only when ready to resume passive capture. Calibration must
+still match 1920�991 at 120 DPI. Other layouts fail closed.
+
+## Validation recorded on Windows (previous dashboard release)
 
 - Full offline suite: **2,302 passed**, three existing getpass warnings, 167.74 seconds.
 - Final focused desktop suite after additional lifecycle/duplicate-evidence tests: **34 passed**.
@@ -125,3 +216,5 @@ existing Phase 8 secure-authentication suite.
 
 The PR's Safe Offline CI run validates the final commit, including the six tests
 added after the initial full-suite run. No IQ Option connection was made.
+
+Current desktop-adapter implementation, validation results and launch commands: [integration report](desktop-adapter-integration.md).

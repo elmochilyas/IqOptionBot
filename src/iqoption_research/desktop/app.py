@@ -16,10 +16,24 @@ from iqoption_research.desktop.core import STUDY, require_slot, slot_used, slots
 from iqoption_research.desktop.diagnostics_panel import ModelDiagnosticsPanel
 from iqoption_research.desktop.execution_center_panel import ExecutionCenterPanel
 from iqoption_research.desktop.laboratory_panel import ModelLaboratoryPanel
+from iqoption_research.desktop.overview_panel import OverviewPanel
 from iqoption_research.desktop.process import SessionProcess, refresh
+from iqoption_research.desktop.settings_panel import SettingsPanel
 from iqoption_research.desktop.shadow_panel import ShadowEvaluationPanel
+from iqoption_research.desktop.theme import (
+    HEADER_HEIGHT,
+    MIN_WINDOW,
+    SIDEBAR_WIDTH,
+    SPACING,
+    apply_dark_surface_recursive,
+    apply_styles,
+)
+from iqoption_research.desktop.widgets import NavItem, StatusChip
 from iqoption_research.desktop.windows import DashboardMutex
 from iqoption_research.desktop.workstation import WorkstationPanels
+from iqoption_research.desktop_observation.journal import SidecarJournal
+from iqoption_research.desktop_observation.service import DesktopObservationService
+from iqoption_research.research.prospective_eval import UnverifiedOutcomeProvenanceError
 from iqoption_research.research.prospective_pilot import (
     PilotStudySpecification,
     ProspectivePilotError,
@@ -32,37 +46,171 @@ class Dashboard:
         self.process = SessionProcess(root)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="offline-audit")
         self.pending: Future[dict[str, Any]] | None = None
+        # Queue the authoritative offline audit before any panel queues its own
+        # executor work, so startup evidence is not blocked behind tab scans.
+        self.refresh()
         self.snapshot: dict[str, Any] | None = None
+        self.degraded_panels: set[str] = set()
         self.launch_requested = False
         self.closing = False
         self.last_session = ""
         self.schedule_text = ""
         self.local_zone = ZoneInfo("Africa/Casablanca")
-        window.title("IQOPTION · Research Workstation V2")
-        window.geometry(f"1180x{min(740, window.winfo_screenheight() - 100)}")
-        window.minsize(960, 620)
-        style = ttk.Style(window)
-        style.theme_use("clam")
-        style.configure("TFrame", background="#eef2f6")
-        style.configure("TLabel", background="#eef2f6", font=("Segoe UI", 10))
-        style.configure("Title.TLabel", font=("Segoe UI", 22, "bold"), foreground="#17324d")
-        style.configure("Safety.TLabel", foreground="#9c3414", font=("Segoe UI", 11, "bold"))
-        style.configure("TButton", font=("Segoe UI", 10), padding=8)
-        style.configure("Treeview", rowheight=28, font=("Segoe UI", 10))
-        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
-        body = ttk.Frame(window, padding=20)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="Research Workstation V2", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(body, text="EURUSD / M1 · Frozen Random Forest · Threshold 0.60").pack(anchor="w")
-        ttk.Label(
-            body,
-            text="NO_DEMONSTRATED_EDGE    |    ORDERS DISABLED    |    Authority NONE",
-            style="Safety.TLabel",
-        ).pack(anchor="w", pady=(10, 12))
-        self.clock = ttk.Label(body)
-        self.clock.pack(anchor="w")
-        notebook = ttk.Notebook(body)
-        phase_body = ttk.Frame(notebook, padding=12)
+        self.desktop_observation = DesktopObservationService.from_environment(
+            journal=SidecarJournal(root / "data" / "desktop_observation")
+        )
+        window.title("IQOPTION · Research Workstation")
+        window.geometry(f"1366x{min(768, max(700, window.winfo_screenheight() - 80))}")
+        window.minsize(*MIN_WINDOW)
+        apply_styles(window)
+
+        shell = ttk.Frame(window, style="TFrame")
+        shell.pack(fill="both", expand=True)
+
+        # --- Left Sidebar Navigation -----------------------------------------
+        self.sidebar = ttk.Frame(shell, style="Nav.TFrame", width=SIDEBAR_WIDTH)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+        ttk.Frame(shell, style="Border.TFrame", width=1).pack(side="left", fill="y")
+
+        brand = ttk.Frame(
+            self.sidebar,
+            style="Nav.TFrame",
+            padding=(SPACING["l"], SPACING["l"], SPACING["m"], SPACING["m"]),
+        )
+        brand.pack(fill="x")
+        ttk.Label(brand, text="IQ RESEARCH", style="NavTitle.TLabel").pack(anchor="w")
+        ttk.Label(brand, text="Workstation v2", style="NavSub.TLabel").pack(anchor="w")
+
+        self.nav_buttons: dict[str, NavItem] = {}
+        self._workspaces: dict[str, tk.Widget] = {}
+        self.active_section = "Overview"
+
+        ttk.Label(self.sidebar, text="WORKSPACES", style="NavGroup.TLabel").pack(
+            anchor="w", padx=SPACING["l"], pady=(SPACING["s"], SPACING["xs"])
+        )
+        workspace_sections = (
+            ("Overview", "▪"),
+            ("Data Collection", "◫"),
+            ("Data Library", "⛁"),
+            ("AI Research", "◈"),
+            ("Live Testing", "◉"),
+            ("Reports", "▤"),
+        )
+        for name, icon in workspace_sections:
+            item = NavItem(self.sidebar, name, icon, self._nav_cmd(name))
+            item.pack(fill="x", pady=1)
+            self.nav_buttons[name] = item
+
+        ttk.Label(self.sidebar, text="SYSTEM", style="NavGroup.TLabel").pack(
+            anchor="w", padx=SPACING["l"], pady=(SPACING["l"], SPACING["xs"])
+        )
+        system_sections = (
+            ("Accounts", "◎"),
+            ("Settings", "⚙"),
+            ("Diagnostics", "⌖"),
+        )
+        for name, icon in system_sections:
+            item = NavItem(self.sidebar, name, icon, self._nav_cmd(name))
+            item.pack(fill="x", pady=1)
+            self.nav_buttons[name] = item
+
+        nav_footer = ttk.Frame(
+            self.sidebar, style="Nav.TFrame", padding=(SPACING["l"], SPACING["m"])
+        )
+        nav_footer.pack(side="bottom", fill="x")
+        ttk.Label(nav_footer, text="Research-Only Mode", style="NavFooter.TLabel").pack(anchor="w")
+        ttk.Label(nav_footer, text="Genuine Execution Disabled", style="NavFooter.TLabel").pack(
+            anchor="w"
+        )
+
+        # --- Right Column: Global Header + Workspace Host --------------------
+        right_col = ttk.Frame(shell, style="TFrame")
+        right_col.pack(side="left", fill="both", expand=True)
+
+        self.header = ttk.Frame(
+            right_col,
+            style="Header.TFrame",
+            height=HEADER_HEIGHT,
+            padding=(SPACING["l"], SPACING["s"]),
+        )
+        self.header.pack(fill="x")
+        self.header.pack_propagate(False)
+        ttk.Frame(right_col, style="Border.TFrame", height=1).pack(fill="x")
+
+        # Header left: Asset/TF, Connection, Masked Account
+        hdr_left = ttk.Frame(self.header, style="Header.TFrame")
+        hdr_left.pack(side="left", fill="y")
+        self.hdr_asset = ttk.Label(hdr_left, text="EURUSD · M1", style="Header.TLabel")
+        self.hdr_asset.pack(side="left", padx=(0, SPACING["m"]))
+        self.hdr_conn = StatusChip(hdr_left, "DISCONNECTED", state="neutral")
+        self.hdr_conn.pack(side="left", padx=(0, SPACING["m"]))
+        self.hdr_account = ttk.Label(hdr_left, text="Account: None", style="HeaderSecondary.TLabel")
+        self.hdr_account.pack(side="left")
+
+        # Header right: Research-only status + compact clock
+        hdr_right = ttk.Frame(self.header, style="Header.TFrame")
+        hdr_right.pack(side="right", fill="y")
+        self.hdr_authority = StatusChip(
+            hdr_right,
+            "Research Only · Execution Disabled",
+            state="warning",
+        )
+        self.hdr_authority.pack(side="left", padx=(0, SPACING["m"]))
+        self.clock = ttk.Label(hdr_right, text="", style="HeaderSecondary.TLabel")
+        self.clock.pack(side="left")
+
+        # Hidden compatibility labels (not packed into the main shell)
+        self.system_status = ttk.Label(
+            right_col, text="Accounts and collector: loading offline state…"
+        )
+        self.subsystem_status = ttk.Label(
+            right_col, text="Research subsystems: loading offline state…"
+        )
+        self.state = ttk.Label(right_col, text="Loading offline audit…")
+
+        # --- Workspace Stack -------------------------------------------------
+        self.workspace_host = ttk.Frame(right_col, style="TFrame")
+        self.workspace_host.pack(fill="both", expand=True)
+
+        # 1. Overview
+        self.overview_panel = OverviewPanel(self.workspace_host, on_navigate=self.navigate)
+        self._workspaces["Overview"] = self.overview_panel
+
+        # 2. Data Collection (Historical Backfill + Continuous Live Collection)
+        self.collection_notebook = ttk.Notebook(self.workspace_host)
+        self._workspaces["Data Collection"] = self.collection_notebook
+        self.collection_center = CollectionCenterPanel(self, self.collection_notebook)
+        # Rename tab to "Historical Backfill"
+        self.collection_notebook.tab(0, text="Historical Backfill")
+
+        # 3. Data Library & 7. Accounts (from WorkstationPanels)
+        self.workstation_notebook = ttk.Notebook(self.workspace_host)
+        self.accounts_notebook = ttk.Notebook(self.workspace_host)
+        self.workstation = WorkstationPanels(
+            self,
+            self.workstation_notebook,
+            account_notebook=self.accounts_notebook,
+            collector_notebook=self.collection_notebook,
+        )
+        self._workspaces["Accounts"] = self.accounts_notebook
+        self._workspaces["Data Library"] = self.workstation_notebook
+
+        # 4. AI Research
+        self.ai_notebook = ttk.Notebook(self.workspace_host)
+        self._workspaces["AI Research"] = self.ai_notebook
+        self.laboratory = ModelLaboratoryPanel(self, self.ai_notebook)
+
+        # 5. Live Testing
+        self.live_notebook = ttk.Notebook(self.workspace_host)
+        self._workspaces["Live Testing"] = self.live_notebook
+        self.shadow_evaluation = ShadowEvaluationPanel(self, self.live_notebook)
+        self.execution_center = ExecutionCenterPanel(self, self.live_notebook)
+
+        # 6. Reports (Legacy Phase 38 Evaluation + Session Reports)
+        self.reports_notebook = ttk.Notebook(self.workspace_host)
+        self._workspaces["Reports"] = self.reports_notebook
+        phase_body = ttk.Frame(self.reports_notebook, padding=12)
         self.identity = ttk.Label(phase_body, text="Verifying immutable study and both anchors…")
         self.identity.pack(anchor="w", pady=4)
         self.next_slot = ttk.Label(phase_body)
@@ -78,8 +226,6 @@ class Dashboard:
         self.market.pack(anchor="w", pady=4)
         self.wallet = ttk.Label(phase_body, text="Wallet: UNKNOWN (no live verification)")
         self.wallet.pack(anchor="w", pady=4)
-        self.system_status = ttk.Label(body, text="Accounts and collector: loading offline state…")
-        self.system_status.pack(anchor="w", pady=4)
         controls = ttk.Frame(phase_body)
         controls.pack(fill="x", pady=10)
         self.start_button = ttk.Button(controls, text="Start Observation", command=self.start)
@@ -96,36 +242,48 @@ class Dashboard:
             text="Use saved Windows Vault credentials for this session",
             variable=self.saved,
         ).pack(side="left", padx=16)
-        self.state = ttk.Label(body, text="Loading offline audit…", wraplength=1100)
-        self.state.pack(anchor="w", pady=(0, 8))
         self.progress = ttk.Progressbar(phase_body, maximum=100)
         self.progress.pack(fill="x", pady=(0, 10))
-        ttk.Label(
-            body,
-            text=(
-                "Phase 38: ≤5 observations / ≤300 seconds. Collection: ≤120 minutes. "
-                "One explicit Start per session. No automatic starts or retries."
-            ),
-            wraplength=1100,
-        ).pack(side="bottom", anchor="w", pady=(12, 0))
-        notebook.pack(fill="both", expand=True)
-        self.overview = self.text_tab(notebook, "Overview")
-        self.collection_center = CollectionCenterPanel(self, notebook)
-        self.workstation = WorkstationPanels(self, notebook)
-        self.laboratory = ModelLaboratoryPanel(self, notebook)
-        self.shadow_evaluation = ShadowEvaluationPanel(self, notebook)
-        self.model_diagnostics = ModelDiagnosticsPanel(self, notebook)
-        self.execution_center = ExecutionCenterPanel(self, notebook)
         evaluation = ttk.Notebook(phase_body)
         evaluation.pack(fill="both", expand=True)
-        notebook.add(phase_body, text="Model Evaluation")
+        self.reports_notebook.add(phase_body, text="Legacy Phase 38 Evaluation")
+        self.overview = self.text_tab(self.reports_notebook, "Legacy Overview Log")
         self.audit = self.text_tab(evaluation, "Sessions & wallet audit")
         self.recovery = self.text_tab(evaluation, "Missing labels / recovery preview")
         self.schedule = self.text_tab(evaluation, "Registered slots")
         self.details = self.text_tab(evaluation, "Verified offline report")
+
+        # 8. Settings
+        self.settings_panel = SettingsPanel(self.workspace_host, root)
+        self._workspaces["Settings"] = self.settings_panel
+
+        # 9. Diagnostics
+        self.diagnostics_notebook = ttk.Notebook(self.workspace_host)
+        self._workspaces["Diagnostics"] = self.diagnostics_notebook
+        self.model_diagnostics = ModelDiagnosticsPanel(self, self.diagnostics_notebook)
+
+        # Apply dark theme to all legacy raw Tk widgets (Text, Listbox, Canvas)
+        apply_dark_surface_recursive(self.workspace_host)
+
+        self.navigate("Overview")
         window.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
         self.tick()
+
+    def _nav_cmd(self, section: str) -> Any:
+        return lambda: self.navigate(section)
+
+    def navigate(self, section: str) -> None:
+        """Switch the active workspace in the main content area."""
+        if section not in self._workspaces:
+            return
+        for name, widget in self._workspaces.items():
+            widget.pack_forget()
+            btn = self.nav_buttons.get(name)
+            if btn is not None:
+                btn.set_active(name == section)
+        self._workspaces[section].pack(fill="both", expand=True)
+        self.active_section = section
 
     def text_tab(self, notebook: ttk.Notebook, title: str) -> tk.Text:
         frame = ttk.Frame(notebook, padding=8)
@@ -155,10 +313,27 @@ class Dashboard:
         widget.yview_moveto(0)
         widget.configure(state="disabled")
 
+    def _safe_panel_tick(self, name: str, panel: Any) -> bool:
+        """Keep one degraded panel from blocking navigation or the timer loop."""
+        try:
+            panel.tick()
+        except Exception as exc:  # noqa: BLE001 - isolate per-panel failures
+            self.degraded_panels.add(name)
+            self.state.configure(text=f"{name} degraded: {type(exc).__name__}: {exc}")
+            current = str(self.subsystem_status.cget("text"))
+            if "DEGRADED PANELS" not in current:
+                self.subsystem_status.configure(
+                    text=current + " · DEGRADED PANELS: " + ", ".join(sorted(self.degraded_panels))
+                )
+            return True
+        return bool(panel.busy()) if hasattr(panel, "busy") else False
+
     def refresh(self) -> None:
         if self.pending is None:
             self.pending = self.executor.submit(refresh, self.root)
-            self.refresh_button.state(["disabled"])
+            button = getattr(self, "refresh_button", None)
+            if button is not None:
+                button.state(["disabled"])
 
     def start(self) -> None:
         if hasattr(self, "workstation") and self.workstation.busy():
@@ -175,27 +350,54 @@ class Dashboard:
         self.process.stop()
         self.state.configure(text="Cancelling; waiting for evidence preservation and process exit…")
 
+    def _finalize_close(self) -> None:
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        collection_center = getattr(self, "collection_center", None)
+        if collection_center is not None:
+            collection_center.shutdown()
+        shadow_eval = getattr(self, "shadow_evaluation", None)
+        if shadow_eval is not None and hasattr(shadow_eval, "shutdown"):
+            shadow_eval.shutdown()
+        exec_center = getattr(self, "execution_center", None)
+        if exec_center is not None and hasattr(exec_center, "shutdown"):
+            exec_center.shutdown()
+        desktop_observation = getattr(self, "desktop_observation", None)
+        if desktop_observation is not None:
+            desktop_observation.stop()
+        self.window.destroy()
+
     def close(self) -> None:
         self.closing = True
         self.stop()
-        if self.process.child is None:
-            self.executor.shutdown(wait=False, cancel_futures=True)
-            collection_center = getattr(self, "collection_center", None)
-            if collection_center is not None:
-                collection_center.shutdown()
-            shadow_eval = getattr(self, "shadow_evaluation", None)
-            if shadow_eval is not None and hasattr(shadow_eval, "shutdown"):
-                shadow_eval.shutdown()
-            exec_center = getattr(self, "execution_center", None)
-            if exec_center is not None and hasattr(exec_center, "shutdown"):
-                exec_center.shutdown()
-            self.window.destroy()
+        exec_center = getattr(self, "execution_center", None)
+        if exec_center is not None and hasattr(exec_center, "shutdown"):
+            # Request stop only. The dashboard tick performs bounded polling; Tk never
+            # joins the runtime worker thread.
+            exec_center.shutdown()
+        if self.process.child is not None or (
+            exec_center is not None and hasattr(exec_center, "busy") and exec_center.busy()
+        ):
+            self.state.configure(
+                text="Shutting down active sessions; final PAPER report will be persisted…"
+            )
+            return
+        self._finalize_close()
 
     def render(self) -> None:
         if self.snapshot is None:
             return
         snapshot = self.snapshot
         status, study = snapshot["status"], snapshot["study"]
+        connection = self.process.live_state().get("connection", "DISCONNECTED")
+        status_text = (
+            "Research provenance VERIFIED · Outcome evaluation READY · "
+            f"Model preflight {'READY' if snapshot['model_eligible'] else 'FAILED'} · "
+            f"Account {connection} (no credential probe) · "
+            "Desktop Shadow read-only/independent · Research operations fail closed"
+        )
+        if self.degraded_panels:
+            status_text += " · DEGRADED PANELS: " + ", ".join(sorted(self.degraded_panels))
+        self.subsystem_status.configure(text=status_text)
         classifications = sorted({str(w["classification"]) for w in snapshot["wallets"]})
         self.wallet.configure(
             text="Recorded wallet classification: "
@@ -281,13 +483,55 @@ class Dashboard:
         )
         self.write(self.details, json.dumps(status, indent=2))
 
+    def render_subsystem_failure(
+        self, exc: Exception, subsystem: str = "Research provenance"
+    ) -> None:
+        """Show an explicit blocked state without hiding the original integrity error."""
+        self.snapshot = None
+        connection = self.process.live_state().get("connection", "DISCONNECTED")
+        self.identity.configure(text=f"{subsystem} FAILED — displayed report is stale")
+        self.subsystem_status.configure(
+            text=(
+                f"{subsystem} FAILED / BLOCKED · Outcome evaluation BLOCKED · "
+                "Live observation/execution BLOCKED · "
+                f"Account {connection} (no credential probe) · "
+                "Desktop Shadow and DIAGNOSTICS remain independently accessible"
+            )
+        )
+        self.state.configure(text=f"{subsystem} failed: {type(exc).__name__}: {exc}")
+        if isinstance(exc, UnverifiedOutcomeProvenanceError):
+            action = (
+                "ACTION: restore or re-collect a checksum-bound broker acquisition receipt for "
+                "the affected outcome candle through the existing operator-supervised flow. "
+                "No candle, receipt or validation rule was changed or bypassed."
+            )
+        else:
+            action = (
+                "ACTION: repair the affected local evidence or configuration through its "
+                "existing operator workflow, then use Refresh offline. No validation was bypassed."
+            )
+        blocked = "\n".join([
+            f"{subsystem.upper()}        FAILED / BLOCKED",
+            "OUTCOME EVALUATION      BLOCKED",
+            "LIVE/EXECUTION          BLOCKED (orders disabled)",
+            f"ACCOUNT                 {connection} (no credential probe)",
+            "DESKTOP SHADOW          INDEPENDENT READ-ONLY STATUS",
+            "DIAGNOSTICS             AVAILABLE (unaffected tabs remain usable)",
+            "",
+            f"ORIGINAL ERROR          {type(exc).__name__}: {exc}",
+            action,
+            "",
+            "Fail-closed state retained; no provenance was fabricated or removed.",
+        ])
+        self.wallet.configure(text="Wallet classification: UNKNOWN (research blocked)")
+        self.next_slot.configure(text="Registered slots unavailable while research is blocked")
+        for widget in (self.overview, self.audit, self.recovery, self.schedule, self.details):
+            self.write(widget, blocked)
+
     def tick(self) -> None:
         now = datetime.now(UTC)
         self.clock.configure(
-            text=(
-                f"UTC  {now:%a %d %b %Y  %H:%M:%S}      |      "
-                f"Morocco  {now.astimezone(self.local_zone):%a %d %b %Y  %H:%M:%S %z}"
-            )
+            text=f"{now:%H:%M:%S} UTC · {now.astimezone(self.local_zone):%H:%M} Local"
         )
         if self.pending is not None and self.pending.done():
             try:
@@ -309,9 +553,7 @@ class Dashboard:
                         else "Offline audit refreshed. Connection not probed."
                     )
             except Exception as exc:  # noqa: BLE001 - display offline failure, fail closed
-                self.snapshot = None
-                self.identity.configure(text="Preflight failed — displayed report is stale")
-                self.state.configure(text=f"Preflight/refresh failed: {type(exc).__name__}: {exc}")
+                self.render_subsystem_failure(exc, "Research preflight")
             finally:
                 self.pending = None
                 self.launch_requested = False
@@ -358,31 +600,35 @@ class Dashboard:
                 self.schedule_text = schedule_text
                 self.write(self.schedule, self.schedule_text)
             try:
-                current = require_slot(self.root / STUDY, now=now)
+                current = require_slot(self.root / STUDY, now=now, study=study)
                 can_start = self.snapshot["model_eligible"] and not slot_used(
                     self.root, self.snapshot, current
                 )
-            except ProspectivePilotError:
-                self.snapshot = None
-                self.identity.configure(text="Study integrity check FAILED — report is stale")
+            except ProspectivePilotError as exc:
+                self.render_subsystem_failure(exc, "Study integrity")
                 can_start = False
             except (ValueError, OSError):
                 can_start = False
         busy = self.process.child is not None
+        for name in (
+            "workstation",
+            "laboratory",
+            "shadow_evaluation",
+            "execution_center",
+            "model_diagnostics",
+        ):
+            panel = getattr(self, name, None)
+            if panel is not None:
+                self._safe_panel_tick(name, panel)
         if hasattr(self, "workstation"):
-            self.workstation.tick()
             busy = busy or self.workstation.future is not None
         if hasattr(self, "laboratory"):
-            self.laboratory.tick()
             busy = busy or self.laboratory.busy()
         if hasattr(self, "shadow_evaluation"):
-            self.shadow_evaluation.tick()
             busy = busy or self.shadow_evaluation.busy()
         if hasattr(self, "execution_center"):
-            self.execution_center.tick()
             busy = busy or self.execution_center.busy()
         if hasattr(self, "model_diagnostics"):
-            self.model_diagnostics.tick()
             busy = busy or self.model_diagnostics.busy()
         self.start_button.state([
             "!disabled"
@@ -391,7 +637,9 @@ class Dashboard:
         ])
         self.stop_button.state(["!disabled" if busy else "disabled"])
         if self.closing and not busy:
-            self.close()
+            # close() already requested bounded shutdown; finalize here instead of
+            # re-entering close() so lifecycle handlers run exactly once.
+            self._finalize_close()
             return
         self.window.after(500, self.tick)
 

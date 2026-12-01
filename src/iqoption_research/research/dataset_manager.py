@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,6 +72,44 @@ INELIGIBLE_WALLET_MARKERS: Final[tuple[str, ...]] = (
     "TEST_EVIDENCE",
     "FAKE_CANDLE",
 )
+
+
+GAP_AWARE_MIN_VERIFIED_CANDLES: Final[int] = 10000
+
+
+def gap_aware_development_eligible(report: Mapping[str, Any] | None) -> bool:
+    """Whether a collection job may back a gap-aware development research snapshot.
+
+    The policy is intentionally narrow. A job qualifies only when its integrity
+    report carries no integrity errors, its provenance is authentic broker
+    collection, every still-uncovered market-open bar is classified as confirmed
+    source unavailability (never unexplained), and it contributes at least
+    :data:`GAP_AWARE_MIN_VERIFIED_CANDLES` verified candles. ``verified: true`` is
+    deliberately not required here: that flag still describes complete coverage and
+    remains enforced by the complete-collection snapshot path.
+
+    A job failing this predicate stays rejected by every snapshot path.
+    """
+    from iqoption_research.market_data.collection_engine import (
+        COVERAGE_CLASSIFIED_UNAVAILABLE,
+    )
+
+    if not report:
+        return False
+    if report.get("errors"):
+        return False
+    if str(report.get("coverage_classification") or "") != COVERAGE_CLASSIFIED_UNAVAILABLE:
+        return False
+    if "AUTHENTIC_BROKER_COLLECTION" not in (report.get("provenance_status") or []):
+        return False
+    confirmed_gaps = 0
+    for gap in report.get("coverage_gaps") or []:
+        if int(gap.get("unexplained_open_bars") or 0) > 0:
+            return False
+        confirmed_gaps += len(gap.get("confirmed_source_gaps") or [])
+    if confirmed_gaps <= 0:
+        return False
+    return int(report.get("unique_verified_candles") or 0) >= GAP_AWARE_MIN_VERIFIED_CANDLES
 
 
 class DatasetManagerError(Exception):
@@ -458,9 +497,93 @@ class ResearchDatasetManager:
 
         return entry
 
-    def discover_sources(self) -> list[DiscoveredSource]:
-        """Scan data catalogs and extended collection directories for potential datasets."""
+    def _collection_eligibility(
+        self, *, verify: bool = True, gap_aware_development: bool = False
+    ) -> dict[Path, str | None]:
+        """Apply the complete-job policy to receipt-bound historical sources.
+
+        Legacy catalog files retain their established policy. A repeated file
+        may qualify through any fully verified acquisition, never through a
+        checkpoint's cached completion flag alone.
+
+        ``gap_aware_development`` additionally accepts sources bound to a job that
+        satisfies :func:`gap_aware_development_eligible`, the operator-approved
+        policy for gap-aware development research snapshots. It always runs a
+        fresh integrity verification: the widened acceptance set must never rest
+        on a checkpoint's cached completion flag.
+        """
+        from iqoption_research.market_data.collection_engine import HistoricalCollectionCoordinator
+
+        bindings: dict[Path, set[str]] = {}
+        for path in (self.root / "data/collection_receipts").glob("rcpt_*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                target = (self.root / data["parquet_relative_path"]).resolve()
+                bindings.setdefault(target, set()).add(str(data["job_id"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        if not bindings:
+            return {}
+        all_jobs = {job for jobs in bindings.values() for job in jobs}
+        if not verify and not gap_aware_development:
+            # Discovery is an inventory estimate, never snapshot authorization.
+            # Do not compete with an active Collection Center verification.
+            complete: set[str] = set()
+            for job in all_jobs:
+                try:
+                    checkpoint = json.loads(
+                        (self.root / "data/collection_checkpoints" / f"{job}.json").read_text(
+                            encoding="utf-8"
+                        )
+                    )
+                    if checkpoint.get("status") in {"COMPLETED_VERIFIED", "COMPLETED"}:
+                        complete.add(job)
+                except (OSError, ValueError):
+                    continue
+            return {
+                path: None if jobs & complete else "INELIGIBLE_COLLECTION_COVERAGE_OR_INTEGRITY"
+                for path, jobs in bindings.items()
+            }
+        coordinator = HistoricalCollectionCoordinator(self.root)
+        reports = {job: coordinator.verify_job_integrity(job) for job in sorted(all_jobs)}
+        verified_paths: dict[str, set[str]] = {
+            job: {
+                str((self.root / p).resolve())
+                for p in reports[job].get("verified_parquet_paths", [])
+            }
+            for job in all_jobs
+        }
+        acceptable: set[str] = set()
+        for job in all_jobs:
+            report = reports[job]
+            if report.get("verified") or (
+                gap_aware_development and gap_aware_development_eligible(report)
+            ):
+                acceptable.add(job)
+        return {
+            path: (
+                None
+                if any(
+                    job in acceptable and str(path) in verified_paths[job] for job in jobs_of_path
+                )
+                else "INELIGIBLE_COLLECTION_COVERAGE_OR_INTEGRITY"
+            )
+            for path, jobs_of_path in bindings.items()
+        }
+
+    def discover_sources(self, *, gap_aware_development: bool = False) -> list[DiscoveredSource]:
+        """Scan data catalogs and extended collection directories for potential datasets.
+
+        ``gap_aware_development`` widens the collection-coverage gate for
+        receipt-bound sources so a gap-aware development snapshot can be built
+        from independently verified observations of a partially collected job.
+        Every other eligibility rule is unchanged.
+        """
         sources: list[DiscoveredSource] = []
+        collection_eligibility = self._collection_eligibility(
+            verify=gap_aware_development,
+            gap_aware_development=gap_aware_development,
+        )
 
         # 1. Discover catalogued Parquet datasets (e.g. data/datasets/catalog.db)
         cat_info = self._get_catalog()
@@ -508,6 +631,10 @@ class ResearchDatasetManager:
                             is_eligible = False
                             reason = "INELIGIBLE_CHECKSUM_MISMATCH"
 
+                    collection_reason = collection_eligibility.get(parquet_full.resolve())
+                    if collection_reason:
+                        is_eligible = False
+                        reason = collection_reason
                     sources.append(
                         DiscoveredSource(
                             source_id=entry.dataset_id,
@@ -610,6 +737,7 @@ class ResearchDatasetManager:
         output_dir: Path | None = None,
         snapshot_id: str | None = None,
         max_gap_minutes: int = 10,
+        gap_aware_development: bool = False,
     ) -> ResearchDatasetSnapshot:
         """Merge, deduplicate, conflict-quarantine, and snapshot eligible research data.
 
@@ -618,8 +746,12 @@ class ResearchDatasetManager:
         catalog_entries_by_source_id: dict[str, CatalogEntry] = {}
 
         if sources is None:
-            all_sources = self.discover_sources()
+            all_sources = self.discover_sources(gap_aware_development=gap_aware_development)
             sources = [s for s in all_sources if s.is_eligible]
+            collection_eligibility = self._collection_eligibility(
+                gap_aware_development=gap_aware_development
+            )
+            sources = [s for s in sources if not collection_eligibility.get(s.path.resolve())]
             cat_info = self._get_catalog()
             if cat_info is not None:
                 cat, _ = cat_info
@@ -630,7 +762,13 @@ class ResearchDatasetManager:
                             catalog_entries_by_source_id[s.source_id] = entry
         else:
             # Enforce documented eligibility rules on caller-supplied sources
+            collection_eligibility = self._collection_eligibility(
+                gap_aware_development=gap_aware_development
+            )
             for s in sources:
+                reason = collection_eligibility.get(s.path.resolve())
+                if reason:
+                    raise DatasetIntegrityError(f"{s.source_id}: {reason}")
                 if not s.is_eligible:
                     raise DatasetIntegrityError(
                         f"Ineligible source supplied to prepare_dataset: {s.source_id} "
@@ -1001,6 +1139,108 @@ class ResearchDatasetManager:
             parquet_path=final_parquet,
             manifest_path=final_manifest,
         )
+
+    def prepare_eligible_partition(
+        self,
+        snapshot_id: str,
+        *,
+        exclude_provenance: Sequence[str] = ("EXTENDED_LIVE_COLLECTION",),
+        split_edges: tuple[float, float, float, float] = (0.60, 0.75, 0.85, 1.0),
+        embargo_bars: int = 1,
+        output_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Derive an eligible development partition manifest from a frozen snapshot.
+
+        The source snapshot is never modified. Rows contributed by excluded
+        provenance classes (by default EXTENDED_LIVE_COLLECTION sessions, every
+        one of which carries CONFLICTING_ACCOUNT_INDICATORS) are dropped, the
+        canonical next-bar dataset is rebuilt, and a purged chronological split
+        plan is recorded for pre-registration.
+        """
+        from iqoption_research.research.next_bar import (
+            build_next_bar_dataset,
+            chronological_split_plan,
+        )
+
+        snapshot = next(
+            (s for s in self.list_snapshots() if s.manifest.snapshot_id == snapshot_id),
+            None,
+        )
+        if snapshot is None:
+            raise DatasetManagerError(f"Snapshot not found: {snapshot_id}")
+        if not snapshot.verify_integrity():
+            raise DatasetIntegrityError(f"Snapshot integrity verification failed: {snapshot_id}")
+
+        manifest = snapshot.manifest
+        manifest_json = json.loads(snapshot.manifest_path.read_text(encoding="utf-8"))
+        excluded_boundaries: dict[str, list[int]] = {}
+        for record in manifest.source_files:
+            if record.get("provenance") not in exclude_provenance:
+                continue
+            if record.get("source_type") != "EXTENDED_SESSION":
+                continue
+            info = inspect_session(
+                self.root / "data/extended_collection" / str(record["source_id"])
+            )
+            excluded_boundaries[str(record["source_id"])] = sorted(
+                int(b) for b in info.get("boundaries") or []
+            )
+        excluded_ts = {b for values in excluded_boundaries.values() for b in values}
+
+        candles = [c for c in snapshot.load_candles() if c.from_ts not in excluded_ts]
+        dataset = build_next_bar_dataset(candles)
+        splits = chronological_split_plan(dataset, edges=split_edges, embargo_bars=embargo_bars)
+
+        partition_manifest: dict[str, Any] = {
+            "partition_id": f"{snapshot_id}_eligible",
+            "source_snapshot_id": snapshot_id,
+            "source_snapshot_sha256": manifest.sha256_checksum,
+            "source_snapshot_manifest_sha256": manifest_json.get("manifest_sha256"),
+            "contract": dataset.contract.to_dict(),
+            "contract_signature": dataset.contract.signature(),
+            "dataset_fingerprint": dataset.fingerprint,
+            "excluded_provenance": list(exclude_provenance),
+            "excluded_sessions": excluded_boundaries,
+            "excluded_rows": len(excluded_ts),
+            "source_rows": len(candles),
+            "usable_rows": len(dataset.y),
+            "exclusions": dataset.exclusions,
+            "label_counts": {
+                "up": int((dataset.y == 1).sum()),
+                "down": int((dataset.y == 0).sum()),
+                "tie": int((dataset.y == -1).sum()),
+            },
+            "split_edges": list(split_edges),
+            "embargo_bars": embargo_bars,
+            "splits": {
+                name: {
+                    "rows": len(indices),
+                    "feature_start_min": int(dataset.feature_start[indices].min()),
+                    "feature_start_max": int(dataset.feature_start[indices].max()),
+                    "expiry_min": int(dataset.expiry[indices].min()),
+                    "expiry_max": int(dataset.expiry[indices].max()),
+                }
+                for name, indices in splits.items()
+            },
+            "governance": {
+                "development_partitions": ["train", "calibration", "selection"],
+                "reserved_confirmatory_partition": "test",
+                "test_partition_must_not_be_used_for_selection": True,
+            },
+        }
+
+        out_base = (
+            output_dir.resolve()
+            if output_dir is not None
+            else (self.root / "data/research_partitions").resolve()
+        )
+        out_base.mkdir(parents=True, exist_ok=True)
+        out_path = out_base / f"{partition_manifest['partition_id']}.json"
+        out_path.write_text(
+            json.dumps(partition_manifest, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        partition_manifest["manifest_path"] = str(out_path)
+        return partition_manifest
 
     def list_snapshots(self, base_dir: Path | None = None) -> list[ResearchDatasetSnapshot]:
         """Scan and verify existing research dataset snapshots."""

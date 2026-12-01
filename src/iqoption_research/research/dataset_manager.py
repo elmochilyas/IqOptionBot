@@ -78,37 +78,62 @@ INELIGIBLE_WALLET_MARKERS: Final[tuple[str, ...]] = (
 GAP_AWARE_MIN_VERIFIED_CANDLES: Final[int] = 10000
 
 
+def _is_sunday_reopen_boundary_gap(gap_item: Mapping[str, Any]) -> bool:
+    """True iff an unexplained source gap is strictly a 60s Sun 17:00 America/New_York bar."""
+    from zoneinfo import ZoneInfo
+
+    try:
+        from_ts = int(gap_item["from_ts"])
+        to_ts = int(gap_item["to_ts"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if (to_ts - from_ts) != 60:
+        return False
+    dt_ny = datetime.fromtimestamp(from_ts, UTC).astimezone(ZoneInfo("America/New_York"))
+    return dt_ny.weekday() == 6 and dt_ny.hour == 17 and dt_ny.minute == 0
+
+
 def gap_aware_development_eligible(report: Mapping[str, Any] | None) -> bool:
     """Whether a collection job may back a gap-aware development research snapshot.
 
     The policy is intentionally narrow. A job qualifies only when its integrity
     report carries no integrity errors, its provenance is authentic broker
-    collection, every still-uncovered market-open bar is classified as confirmed
-    source unavailability (never unexplained), and it contributes at least
-    :data:`GAP_AWARE_MIN_VERIFIED_CANDLES` verified candles. ``verified: true`` is
-    deliberately not required here: that flag still describes complete coverage and
-    remains enforced by the complete-collection snapshot path.
+    collection, it contributes at least :data:`GAP_AWARE_MIN_VERIFIED_CANDLES`
+    verified candles, and every uncovered market-open bar is either:
+    - classified as confirmed source unavailability (never unexplained), or
+    - strictly a single-minute Sunday 17:00 America/New_York reopen boundary.
 
     A job failing this predicate stays rejected by every snapshot path.
     """
     from iqoption_research.market_data.collection_engine import (
         COVERAGE_CLASSIFIED_UNAVAILABLE,
+        COVERAGE_CLASSIFIED_UNEXPLAINED,
     )
 
     if not report:
         return False
     if report.get("errors"):
         return False
-    if str(report.get("coverage_classification") or "") != COVERAGE_CLASSIFIED_UNAVAILABLE:
+    classification = str(report.get("coverage_classification") or "")
+    if classification not in {COVERAGE_CLASSIFIED_UNAVAILABLE, COVERAGE_CLASSIFIED_UNEXPLAINED}:
         return False
     if "AUTHENTIC_BROKER_COLLECTION" not in (report.get("provenance_status") or []):
         return False
     confirmed_gaps = 0
+    sunday_reopen_gaps = 0
     for gap in report.get("coverage_gaps") or []:
-        if int(gap.get("unexplained_open_bars") or 0) > 0:
-            return False
+        unexplained_cnt = int(gap.get("unexplained_open_bars") or 0)
+        if unexplained_cnt > 0:
+            if classification != COVERAGE_CLASSIFIED_UNEXPLAINED:
+                return False
+            unexplained_list = gap.get("unexplained_source_gaps") or []
+            if len(unexplained_list) != unexplained_cnt or not all(
+                _is_sunday_reopen_boundary_gap(item) for item in unexplained_list
+            ):
+                return False
+            sunday_reopen_gaps += unexplained_cnt
         confirmed_gaps += len(gap.get("confirmed_source_gaps") or [])
-    if confirmed_gaps <= 0:
+    if confirmed_gaps + sunday_reopen_gaps <= 0:
         return False
     return int(report.get("unique_verified_candles") or 0) >= GAP_AWARE_MIN_VERIFIED_CANDLES
 

@@ -771,3 +771,45 @@ def test_end_to_end_options_product_snapshot_registration_and_failure_report(
         frep.error or ""
     )
     assert frep.gap_count is None
+
+
+def test_gap_aware_sunday_reopen_policy_rejects_intraday_unexplained_gaps() -> None:
+    from iqoption_research.research.dataset_manager import (
+        GAP_AWARE_MIN_VERIFIED_CANDLES,
+        gap_aware_development_eligible,
+    )
+
+    # Sunday 17:00 America/New_York (EDT=21:00 UTC, EST=22:00 UTC) single-bar gap is eligible
+    sun_edt_ts = int(datetime(2026, 10, 18, 21, 0, tzinfo=UTC).timestamp())
+    sun_est_ts = int(datetime(2026, 11, 1, 22, 0, tzinfo=UTC).timestamp())
+    rep_sunday = {
+        "errors": [],
+        "coverage_classification": "INCOMPLETE_MARKET_COVERAGE",
+        "provenance_status": ["AUTHENTIC_BROKER_COLLECTION"],
+        "unique_verified_candles": GAP_AWARE_MIN_VERIFIED_CANDLES,
+        "coverage_gaps": [
+            {
+                "unexplained_open_bars": 2,
+                "unexplained_source_gaps": [
+                    {"from_ts": sun_edt_ts, "to_ts": sun_edt_ts + 60},
+                    {"from_ts": sun_est_ts, "to_ts": sun_est_ts + 60},
+                ],
+                "confirmed_source_gaps": [],
+            }
+        ],
+    }
+    assert gap_aware_development_eligible(rep_sunday) is True
+
+    # Any intraday or multi-bar unexplained gap MUST be rejected (no blanket exemption)
+    tue_ts = int(datetime(2026, 10, 20, 14, 0, tzinfo=UTC).timestamp())
+    rep_intraday = {
+        **rep_sunday,
+        "coverage_gaps": [
+            {
+                "unexplained_open_bars": 1,
+                "unexplained_source_gaps": [{"from_ts": tue_ts, "to_ts": tue_ts + 60}],
+                "confirmed_source_gaps": [],
+            }
+        ],
+    }
+    assert gap_aware_development_eligible(rep_intraday) is False

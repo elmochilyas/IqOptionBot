@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "source": "IQDesktopPoC/artifacts/calibration.json",
+  "reviewed_on_utc": "2026-11-29",
+  "review_result": "Sanitized copy reviewed before transfer: no credentials, account identifiers, PII, screenshots, or machine identifiers retained.",
+  "scope": "Read-only calibrated field regions for one exact IQ Option desktop layout. Recalibration is required for any window size, DPI, or layout change.",
+  "timestamp": "2026-11-29 17:16:25",
+  "window_size": [
+    1920,
+    991
+  ],
+  "dpi": 120,
+  "fields": {
+    "investment_amount": [
+      1774,
+      130,
+      110,
+      31
+    ],
+    "expiration": [
+      1807,
+      202,
+      91,
+      38
+    ],
+    "payout_percentage": [
+      1777,
+      272,
+      136,
+      73
+    ],
+    "potential_profit": [
+      1776,
+      344,
+      135,
+      41
+    ],
+    "balance": [
+      1546,
+      21,
+      154,
+      50
+    ],
+    "selected_asset": [
+      160,
+      109,
+      144,
+      28
+    ],
+    "instrument_family": [
+      160,
+      134,
+      41,
+      27
+    ]
+  },
+  "notes": "Regions are in client-image pixels [x,y,w,h] for the saved window_size.",
+  "image_size": [
+    1920,
+    991
+  ]
+}

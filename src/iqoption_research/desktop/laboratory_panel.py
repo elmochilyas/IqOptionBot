@@ -31,6 +31,7 @@ from iqoption_research.ml.research_engine import (
     ResearchDecisionReport,
     build_experiment_plan_for_hypothesis,
     evaluate_research_decision,
+    payout_from_walk_forward_report,
 )
 from iqoption_research.research.dataset_manager import (
     ResearchDatasetManager,
@@ -1390,7 +1391,8 @@ class ModelLaboratoryPanel:
             "",
         ]
         for rep in summary.reports:
-            dec = evaluate_research_decision(rep)
+            payout = payout_from_walk_forward_report(rep)
+            dec = evaluate_research_decision(rep, payout=payout)
             decisions.append((rep.trial_id, dec))
             lines.append(
                 f"Trial: {rep.trial_id} ({rep.model_family}) -> DECISION: {dec.decision.value}"

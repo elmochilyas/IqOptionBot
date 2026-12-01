@@ -65,7 +65,7 @@ HYPOTHESIS_REGISTRY: Final[tuple[HypothesisSpec, ...]] = (
         category="A",
         title="Short-Term Price Momentum & Reversal",
         market_behavior="Micro-horizon continuation vs mean-reversion in M1 candle bodies/wicks.",
-        feature_preset="price_action",
+        feature_preset="price_action_only",
         supported_horizons=(1, 5),
         model_families=(
             "majority_class",
@@ -430,6 +430,54 @@ def evaluate_payout_economics(
     )
 
 
+def payout_from_walk_forward_report(
+    report: WalkForwardEvaluationReport,
+    *,
+    payout_rate: float = DEFAULT_HYPOTHETICAL_PAYOUT,
+) -> PayoutScenarioReport:
+    """Build a PayoutScenarioReport from ExperimentRunner's WalkForwardEvaluationReport."""
+    break_even = 1.0 / (1.0 + payout_rate)
+    total_obs = int(report.total_valid_opportunities)
+    accepted = int(report.total_selected_samples)
+    coverage = float(report.pooled_coverage)
+    abstention = max(0.0, 1.0 - coverage)
+    wins = int(report.total_wins)
+    losses = int(report.total_losses)
+    ties = int(report.total_ties)
+    net_return = wins * payout_rate - losses * 1.0
+    ev = (net_return / float(accepted)) if accepted > 0 else None
+
+    fold_results = report.fold_results
+    pos_folds = 0
+    for f in fold_results:
+        f_pnl = f.wins * payout_rate - f.losses * 1.0
+        if f_pnl > 0.0:
+            pos_folds += 1
+    total_folds = len(fold_results)
+    stability = (pos_folds / float(total_folds)) if total_folds > 0 else 0.0
+
+    return PayoutScenarioReport(
+        payout_rate=payout_rate,
+        break_even_probability=break_even,
+        selective_threshold=float(report.confidence_threshold),
+        total_observations=total_obs,
+        accepted_signals=accepted,
+        abstention_rate=abstention,
+        coverage=coverage,
+        wins=wins,
+        losses=losses,
+        ties=ties,
+        decisive_win_rate=report.pooled_decisive_accuracy,
+        expected_value_per_signal=ev,
+        simulated_net_return=net_return,
+        max_drawdown=0.0,
+        max_consecutive_losses=0,
+        positive_fold_count=pos_folds,
+        total_folds=total_folds,
+        fold_stability_ratio=stability,
+    )
+
+
 def sweep_development_thresholds(
     y_true: Sequence[int] | np.ndarray,
     p_up: Sequence[float] | np.ndarray,
@@ -654,7 +702,9 @@ def evaluate_research_decision(
             gate_results={"is_non_baseline": False},
         )
 
-    accepted = payout.accepted_signals if payout is not None else report.total_selected_samples
+    eff_payout = payout if payout is not None else payout_from_walk_forward_report(report)
+
+    accepted = eff_payout.accepted_signals
     if accepted < crit.min_accepted_signals:
         reasons.append(
             f"Accepted signals ({accepted}) < required minimum ({crit.min_accepted_signals})."
@@ -669,6 +719,13 @@ def evaluate_research_decision(
     acc_ok = acc is not None and acc >= crit.min_accuracy
     if not acc_ok:
         reasons.append(f"Decisive accuracy ({acc}) < threshold ({crit.min_accuracy}).")
+
+    be_prob = eff_payout.break_even_probability
+    be_ok = acc is not None and acc > be_prob
+    if not be_ok:
+        reasons.append(
+            f"Decisive accuracy ({acc}) <= break-even ({be_prob:.4f} at {eff_payout.payout_rate:.0%} payout)."
+        )
 
     base_imp = report.baseline_improvement_pct
     imp_ok = (
@@ -685,18 +742,14 @@ def evaluate_research_decision(
     if not ece_ok:
         reasons.append(f"Calibration error ECE ({report.pooled_ece}) > max ({crit.max_ece}).")
 
-    ev = (
-        payout.expected_value_per_signal
-        if payout is not None
-        else report.hypothetical_expectancy_85
-    )
+    ev = eff_payout.expected_value_per_signal
     ev_ok = ev is not None and ev >= crit.min_ev_per_signal
     if not ev_ok:
         reasons.append(f"Payout-aware EV ({ev}) < min ({crit.min_ev_per_signal}).")
 
-    stab_ok = payout is not None and payout.fold_stability_ratio >= crit.min_fold_stability
+    stab_ok = eff_payout.fold_stability_ratio >= crit.min_fold_stability
     if not stab_ok:
-        stab_val = payout.fold_stability_ratio if payout is not None else 0.0
+        stab_val = eff_payout.fold_stability_ratio
         reasons.append(f"Fold stability ({stab_val:.2f}) < min ({crit.min_fold_stability:.2f}).")
 
     paired_ok = paired is None or paired.statistically_significant_holm
@@ -706,6 +759,7 @@ def evaluate_research_decision(
     gates = {
         "min_accepted_signals": True,
         "min_accuracy": acc_ok,
+        "above_payout_break_even": be_ok,
         "min_baseline_improvement": imp_ok,
         "max_ece": ece_ok,
         "min_ev_per_signal": ev_ok,

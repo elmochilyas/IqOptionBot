@@ -114,12 +114,12 @@ def test_feature_causality_and_h1_h5_label_boundaries() -> None:
     # Canonical H1 & H5 target contracts exclude missing/last bars cleanly
     h1_spec = TargetSpec(TargetType.DIRECTION_BINARY, horizon_bars=1, tie_policy=TiePolicy.EXCLUDE)
     h5_spec = TargetSpec(TargetType.DIRECTION_BINARY, horizon_bars=5, tie_policy=TiePolicy.EXCLUDE)
-    t_h1 = generate_targets(candles_orig, h1_spec)
-    t_h5 = generate_targets(candles_orig, h5_spec)
-    assert len(t_h1) == len(candles_orig)
-    assert len(t_h5) == len(candles_orig)
-    assert t_h1[-1].valid_mask is False
-    assert all(not t.valid_mask for t in t_h5[-5:])
+    y_h1, mask_h1 = generate_targets(candles_orig, h1_spec)
+    y_h5, mask_h5 = generate_targets(candles_orig, h5_spec)
+    assert len(y_h1) == len(candles_orig)
+    assert len(y_h5) == len(candles_orig)
+    assert bool(mask_h1[-1]) is False
+    assert all(not bool(m) for m in mask_h5[-5:])
 
 
 def test_partition_purge_embargo_and_integrity() -> None:
@@ -385,3 +385,118 @@ def test_laboratory_panel_4_stage_hypothesis_workflow(tmp_path: Path, tk_root: t
     assert plan is not None
     assert panel._staged_plan == plan
     assert panel.sub_notebook.index(panel.sub_notebook.select()) == 1
+
+
+def test_end_to_end_stage_run_experiment_runner_to_candidate_review(
+    tmp_path: Path, tk_root: tk.Tk
+) -> None:
+    """Deterministic E2E test: Stage -> ExperimentRunner -> WalkForward -> Payout -> Decision -> UI."""
+    ensure_reservation_file(tmp_path)
+    base_dir = tmp_path / "data" / "datasets"
+    cat = DatasetCatalog(base_dir / "catalog.db")
+    t0 = int(datetime(2026, 12, 1, 0, 0, tzinfo=UTC).timestamp())
+    candles = _make_synthetic_candles(t0, 1200)
+    res = write_candles_parquet(candles, base_dir, source="iqoption", catalog=cat)
+    p = Path(res.catalog_entry.file_path)
+    if not p.is_absolute():
+        p = base_dir / p
+    sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    src = DiscoveredSource(
+        source_id=res.catalog_entry.dataset_id,
+        source_type="CATALOG_PARQUET",
+        path=p,
+        candle_count=len(candles),
+        from_ts=candles[0].from_ts,
+        to_ts=candles[-1].to_ts,
+        from_utc=datetime.fromtimestamp(candles[0].from_ts, UTC).isoformat(),
+        to_utc=datetime.fromtimestamp(candles[-1].to_ts, UTC).isoformat(),
+        is_eligible=True,
+        exclusion_reason=None,
+        provenance_class="LEGACY_AUTHENTIC_COLLECTION",
+        wallet_classification="UNKNOWN",
+        sha256_checksum=sha,
+    )
+    snap = ResearchDatasetManager(tmp_path).prepare_dataset([src], snapshot_id="rds_e2e_synth")
+
+    class _FakeExecutor:
+        def submit(self, _fn: Any, *_args: Any, **_kwargs: Any) -> Future[Any]:
+            return Future()
+
+    nb = ttk.Notebook(tk_root)
+    dash = SimpleNamespace(
+        root=tmp_path,
+        window=tk_root,
+        executor=_FakeExecutor(),
+        degraded_panels=set(),
+    )
+    panel = ModelLaboratoryPanel(dash, nb)  # type: ignore[arg-type]
+    panel.hypothesis_max_trials.delete(0, "end")
+    panel.hypothesis_max_trials.insert(0, "2")
+    plan = panel._stage_hypothesis_plan()
+    assert plan is not None
+
+    runner = ExperimentRunner(tmp_path)
+    summary = runner.run_suite(snapshot_id=snap.manifest.snapshot_id, plan=plan)
+    assert summary.completed_trials == 2
+    assert summary.execution_authority == "NONE"
+
+    panel._update_candidate_review_from_suite(summary)
+    review_text = panel.candidate_review_text.get("1.0", tk.END)
+    assert summary.suite_id in review_text
+    assert "Authority: NONE" in review_text
+    assert len(panel._last_decisions) == 2
+    assert all(
+        d.decision != ResearchDecision.READY_FOR_INDEPENDENT_CONFIRMATION
+        for _, d in panel._last_decisions
+    )
+
+
+def test_decision_criteria_rejects_548_accuracy_at_80_percent_payout() -> None:
+    """At 80% payout, break-even is 55.56%; 54.8% accuracy (>=54.5% floor) must NOT pass."""
+    rep = WalkForwardEvaluationReport(
+        trial_id="t_80_payout",
+        model_family="logistic_regression",
+        feature_set="price_action",
+        feature_count=12,
+        hyperparameters={},
+        calibration_method="sigmoid",
+        confidence_threshold=0.55,
+        target_horizon_bars=1,
+        tie_policy="exclude",
+        fold_count=3,
+        fold_results=(),
+        total_valid_opportunities=1000,
+        total_selected_samples=500,
+        total_wins=274,
+        total_losses=226,
+        total_ties=0,
+        pooled_decisive_accuracy=0.548,
+        pooled_coverage=0.50,
+        pooled_brier_score=0.248,
+        pooled_log_loss=0.690,
+        pooled_ece=0.015,
+        worst_fold_accuracy=0.54,
+        fold_accuracy_std=0.01,
+        majority_baseline_accuracy_on_mask=0.50,
+        baseline_improvement_pct=4.8,
+        hypothetical_expectancy_85=0.0138,
+        payout_sensitivity={0.80: -0.0136, 0.85: 0.0138},
+        wilson_ci_95=(0.50, 0.59),
+        day_block_bootstrap_ci_95=None,
+        two_day_block_sensitivity_ci_95=None,
+        verdict="NO_DEMONSTRATED_EDGE",
+        research_disposition="NO_DEMONSTRATED_EDGE",
+    )
+    payout_80 = evaluate_payout_economics(
+        [1] * 274 + [0] * 226,
+        [0.60] * 500,
+        payout_rate=0.80,
+        selective_threshold=0.55,
+        fold_ids=[i % 3 for i in range(500)],
+    )
+    dec = evaluate_research_decision(rep, payout=payout_80)
+    assert dec.gate_results["min_accuracy"] is True
+    assert dec.gate_results["above_payout_break_even"] is False
+    assert dec.gate_results["min_ev_per_signal"] is False
+    assert dec.decision != ResearchDecision.DEVELOPMENT_CANDIDATE
+    assert dec.decision != ResearchDecision.READY_FOR_INDEPENDENT_CONFIRMATION

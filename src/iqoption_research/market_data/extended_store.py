@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 import uuid
 from contextlib import closing
 from dataclasses import asdict
@@ -39,7 +40,19 @@ def atomic_json(path: Path, value: dict[str, Any], *, immutable: bool = False) -
             else:
                 os.link(temp, path)  # POSIX rename would overwrite an existing seal.
         else:
-            temp.replace(path)
+            # On Windows, concurrent dashboard status reads can briefly hold a read
+            # handle on state.json / status.json; retry boundedly before failing.
+            delays = (0.01, 0.02, 0.04, 0.08, 0.16)
+            for attempt in range(len(delays) + 1):
+                try:
+                    temp.replace(path)
+                    break
+                except PermissionError as exc:
+                    if attempt >= len(delays):
+                        raise PermissionError(
+                            f"atomic_replace failed on {path.name} after {len(delays) + 1} attempts"
+                        ) from exc
+                    time.sleep(delays[attempt])
     finally:
         temp.unlink(missing_ok=True)
 

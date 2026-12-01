@@ -169,6 +169,31 @@ HYPOTHESIS_REGISTRY: Final[tuple[HypothesisSpec, ...]] = (
         new_evidence_justification="Tests whether probability calibration + abstention isolates a positive-EV subset.",
         limitations="High thresholds shrink sample size and widen confidence intervals.",
     ),
+    HypothesisSpec(
+        hypothesis_id="HYP_G_MULTI_ASSET_SYNCHRONIZED_CONTEXT",
+        category="G",
+        title="Synchronized Multi-Asset Cross-Pair Context (Arm A vs Arm B)",
+        market_behavior=(
+            "Tests whether causally aligned regular-market cross-pair features "
+            "(lagged USD-normalized returns, rolling correlations, relative momentum/vol, "
+            "directional agreement, and triangular divergence) add incremental predictive value "
+            "beyond EURUSD-only features."
+        ),
+        feature_preset="price_action_volatility_trend_temporal",
+        supported_horizons=(1,),
+        model_families=("logistic_regression", "random_forest"),
+        expected_criteria=(
+            "Arm B must outperform matched Arm A on identical timestamps (AUC, log loss, Brier, "
+            "EV at 0.85 payout) with Holm-adjusted p < 0.05 across the predefined comparison family."
+        ),
+        baseline_comparison=(
+            "Controlled Arm B (EURUSD + cross-asset) vs Arm A (EURUSD-only) on identical "
+            "eligible timestamps, partitions, hyperparameters, calibration, and threshold."
+        ),
+        prior_evidence_note="Single-asset EURUSD R1 runs yielded NO_DEMONSTRATED_EDGE.",
+        new_evidence_justification="Introduces genuinely new cross-pair market information.",
+        limitations="Requires synchronized verified regular-market snapshots across all pairs.",
+    ),
 )
 
 HYPOTHESIS_BY_ID: Final[dict[str, HypothesisSpec]] = {

@@ -135,6 +135,7 @@ class ForwardEvaluationResult:
     diagnostics: SelectiveDiagnosticsReport
     decision: ResearchDecisionReport
     execution_authority: str = "NONE"
+    exclusion_breakdown: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -143,6 +144,7 @@ class ForwardEvaluationResult:
             "newly_evaluated_count": self.newly_evaluated_count,
             "skipped_duplicate_count": self.skipped_duplicate_count,
             "total_observations": self.total_observations,
+            "exclusion_breakdown": dict(self.exclusion_breakdown),
             "eval_from_ts": self.eval_from_ts,
             "eval_to_ts": self.eval_to_ts,
             "payout": self.payout.to_dict(),
@@ -342,15 +344,16 @@ def evaluate_frozen_model_incremental(
     root: Path,
     frozen_model_id: str,
     eval_snapshot_id: str,
+    *,
+    auto_prepend_context: bool = True,
 ) -> ForwardEvaluationResult:
     """Evaluate an unchanged frozen model on new R2 observations without retraining."""
     bundle_dir = root / DEFAULT_FORWARD_MODELS_DIR / frozen_model_id
     manifest, model, scaler, calibrator, baseline = _load_and_verify_bundle(bundle_dir)
 
     mgr = ResearchDatasetManager(root)
-    eval_snap = next(
-        (s for s in mgr.list_snapshots() if s.manifest.snapshot_id == eval_snapshot_id), None
-    )
+    all_snaps = mgr.list_snapshots()
+    eval_snap = next((s for s in all_snaps if s.manifest.snapshot_id == eval_snapshot_id), None)
     if eval_snap is None:
         raise ValueError(f"Evaluation snapshot '{eval_snapshot_id}' not found.")
     if not eval_snap.verify_integrity():
@@ -370,9 +373,39 @@ def evaluate_frozen_model_incremental(
     threshold = float(manifest["confidence_threshold"])
     payout_rate = float(manifest.get("spec", {}).get("payout_rate", DEFAULT_HYPOTHETICAL_PAYOUT))
 
-    candles = eval_snap.load_candles()
-    if not candles:
+    batch_candles = sorted(eval_snap.load_candles(), key=lambda c: c.from_ts)
+    if not batch_candles:
         raise ValueError(f"Evaluation snapshot '{eval_snapshot_id}' has zero candles")
+
+    ledger_path = bundle_dir / "access_ledger.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    seen_ts: set[int] = {int(x) for x in ledger.get("evaluated_decision_timestamps", [])}
+
+    # Prepend up to 60 trailing candles from prior inspected R2 snapshots so
+    # incremental batches do not lose ~21 warmup bars at the batch boundary.
+    context_candles: list[Any] = []
+    if auto_prepend_context:
+        batch_first_ts = int(batch_candles[0].from_ts)
+        prior_ids = [
+            str(entry.get("eval_snapshot_id") or entry.get("snapshot_id"))
+            for entry in ledger.get("inspected_snapshots", [])
+            if (entry.get("eval_snapshot_id") or entry.get("snapshot_id"))
+            and (entry.get("eval_snapshot_id") or entry.get("snapshot_id")) != eval_snapshot_id
+        ]
+        prior_by_ts: dict[int, Any] = {}
+        for pid in prior_ids:
+            psnap = next((s for s in all_snaps if s.manifest.snapshot_id == pid), None)
+            if psnap is None or not psnap.verify_integrity():
+                continue
+            for pc in psnap.load_candles():
+                if int(pc.from_ts) < batch_first_ts:
+                    prior_by_ts[int(pc.from_ts)] = pc
+        if prior_by_ts:
+            sorted_prior_ts = sorted(prior_by_ts)[-60:]
+            context_candles = [prior_by_ts[t] for t in sorted_prior_ts]
+
+    candles = context_candles + batch_candles
+    ctx_offset = len(context_candles)
 
     pipe = CausalFeaturePipelineV2(preset_name=str(manifest["feature_preset"]))
     feat_matrix = pipe.compute_features(candles)
@@ -381,14 +414,10 @@ def evaluate_frozen_model_incremental(
         horizon_bars=horizon_bars,
         tie_policy=TiePolicy.EXCLUDE,
     )
-    targets_all, valid_mask_all = generate_targets(
+    targets_all, target_valid_all = generate_targets(
         candles, target_spec, enforce_temporal_continuity=True
     )
-    valid_mask_all = valid_mask_all & (~feat_matrix.warmup_mask)
-
-    ledger_path = bundle_dir / "access_ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    seen_ts: set[int] = {int(x) for x in ledger.get("evaluated_decision_timestamps", [])}
+    valid_mask_all = target_valid_all & (~feat_matrix.warmup_mask)
 
     regimes_all: list[Any] | None = None
     try:
@@ -398,15 +427,50 @@ def evaluate_frozen_model_incremental(
 
     eligible_indices: list[int] = []
     skipped_dup = 0
+    skipped_min_ts = 0
+    warmup_excl = 0
+    ties_excl = 0
+    gaps_excl = 0
+    end_excl = 0
     min_eval_ts = cal_to_ts + (horizon_bars + 5) * 60
-    for idx in np.flatnonzero(valid_mask_all):
+    tf_sec = int(eval_snap.manifest.candle_size_seconds)
+
+    for idx in range(ctx_offset, len(candles)):
         dts = int(feat_matrix.timestamps[idx])
+        is_warmup = bool(feat_matrix.warmup_mask[idx])
+        is_t_valid = bool(target_valid_all[idx])
+        if is_warmup:
+            warmup_excl += 1
+        if not is_t_valid:
+            if idx + horizon_bars >= len(candles):
+                end_excl += 1
+            elif (
+                candles[idx + horizon_bars].from_ts - candles[idx].from_ts
+            ) != horizon_bars * tf_sec:
+                gaps_excl += 1
+            else:
+                ties_excl += 1
+        if not bool(valid_mask_all[idx]):
+            continue
         if dts < min_eval_ts:
+            skipped_min_ts += 1
             continue
         if dts in seen_ts:
             skipped_dup += 1
             continue
-        eligible_indices.append(int(idx))
+        eligible_indices.append(idx)
+
+    exclusion_breakdown = {
+        "batch_total_candles": len(batch_candles),
+        "context_prepended_candles": ctx_offset,
+        "warmup_excluded": warmup_excl,
+        "target_ties_excluded": ties_excl,
+        "target_gaps_excluded": gaps_excl,
+        "end_of_batch_excluded": end_excl,
+        "before_min_eval_ts_excluded": skipped_min_ts,
+        "duplicate_ts_excluded": skipped_dup,
+        "evaluated_count": len(eligible_indices),
+    }
 
     new_rows: list[dict[str, Any]] = []
     if eligible_indices:
@@ -571,6 +635,7 @@ def evaluate_frozen_model_incremental(
         paired=paired,
         diagnostics=diag,
         decision=decision,
+        exclusion_breakdown=exclusion_breakdown,
     )
     (bundle_dir / "cumulative_summary.json").write_text(
         json.dumps(result.to_dict(), indent=2), encoding="utf-8"

@@ -171,6 +171,10 @@ def _merge_s5_snapshots(
             raise ValueError(
                 f"Snapshot {sid} has size {snap.manifest.candle_size_seconds}s, expected 5s."
             )
+        if int((snap.manifest.provenance_breakdown or {}).get("EXTENDED_LIVE_COLLECTION", 0)) > 0:
+            raise PermissionError(
+                f"Snapshot {sid} contains mixed EXTENDED_LIVE_COLLECTION provenance and is excluded."
+            )
         if purpose.upper() == "DEVELOPMENT":
             assert_development_snapshot_allowed(
                 root,
@@ -284,6 +288,13 @@ def prepare_s5_research_dataset(
         m1_snap = all_snaps[m1_id]
         if m1_snap.manifest.symbol != target_symbol or m1_snap.manifest.candle_size_seconds != 60:
             raise ValueError(f"M1 snapshot {m1_id} must match symbol={target_symbol} and size=60s.")
+        if (
+            int((m1_snap.manifest.provenance_breakdown or {}).get("EXTENDED_LIVE_COLLECTION", 0))
+            > 0
+        ):
+            raise PermissionError(
+                f"M1 snapshot {m1_id} contains mixed EXTENDED_LIVE_COLLECTION provenance and is excluded."
+            )
         if purpose.upper() == "DEVELOPMENT":
             assert_development_snapshot_allowed(
                 root,

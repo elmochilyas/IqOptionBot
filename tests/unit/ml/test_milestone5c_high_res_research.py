@@ -350,3 +350,85 @@ def test_desktop_laboratory_high_res_callbacks(tmp_path: Path) -> None:
         executor.shutdown(wait=False)
         with contextlib.suppress(tk.TclError):
             nb.destroy()
+
+
+def test_s5_sunday_reopen_gap_aware_policy_and_extended_live_exclusion(tmp_path: Path) -> None:
+    from iqoption_research.research.dataset_manager import gap_aware_development_eligible
+
+    # S5 Sunday 17:00 America/New_York reopen (2026-11-29T22:00:00Z -> 12 missing 5s bars)
+    s5_sunday_report = {
+        "timeframe_seconds": 5,
+        "coverage_classification": "INCOMPLETE_MARKET_COVERAGE",
+        "provenance_status": ["AUTHENTIC_BROKER_COLLECTION"],
+        "unique_verified_candles": 43188,
+        "errors": [],
+        "coverage_gaps": [
+            {
+                "unexplained_open_bars": 12,
+                "unexplained_source_gaps": [{"from_ts": 1795989600, "to_ts": 1795989660}],
+                "confirmed_source_gaps": [],
+            }
+        ],
+    }
+    assert gap_aware_development_eligible(s5_sunday_report) is True
+
+    # Arbitrary intraday 12-bar gap (Monday 12:00 UTC) must be rejected
+    s5_intraday_report = {
+        **s5_sunday_report,
+        "coverage_gaps": [
+            {
+                "unexplained_open_bars": 12,
+                "unexplained_source_gaps": [{"from_ts": 1796040000, "to_ts": 1796040060}],
+                "confirmed_source_gaps": [],
+            }
+        ],
+    }
+    assert gap_aware_development_eligible(s5_intraday_report) is False
+
+    # Existing M1 Sunday reopen (1 bar) remains eligible
+    m1_sunday_report = {**s5_sunday_report, "timeframe_seconds": 60}
+    m1_sunday_report["coverage_gaps"] = [
+        {
+            "unexplained_open_bars": 1,
+            "unexplained_source_gaps": [{"from_ts": 1795989600, "to_ts": 1795989660}],
+            "confirmed_source_gaps": [],
+        }
+    ]
+    assert gap_aware_development_eligible(m1_sunday_report) is True
+
+    # Mixed EXTENDED_LIVE_COLLECTION snapshot is rejected by prepare_s5_research_dataset
+    base_ts = 1796004000
+    s5, m1 = _synthetic_s5_and_m1(base_ts, 30)
+    cat = DatasetCatalog(tmp_path / "data" / "datasets" / "catalog.db")
+    mgr = ResearchDatasetManager(tmp_path)
+    m1_id = _register_snapshot(tmp_path, cat, mgr, m1, tag="m1")
+    s5_id = _register_snapshot(tmp_path, cat, mgr, s5, tag="s5")
+
+    # Mark M1 snapshot manifest as having EXTENDED_LIVE_COLLECTION provenance
+    from dataclasses import replace
+
+    orig_list = ResearchDatasetManager.list_snapshots
+
+    def _patched_list(self: ResearchDatasetManager) -> list[object]:
+        snaps = orig_list(self)
+        out: list[object] = []
+        for s in snaps:
+            if s.manifest.snapshot_id == m1_id:
+                new_m = replace(
+                    s.manifest,
+                    provenance_breakdown={
+                        "EXTENDED_LIVE_COLLECTION": 5,
+                        "LEGACY_AUTHENTIC_COLLECTION": 25,
+                    },
+                )
+                s = replace(s, manifest=new_m)
+            out.append(s)
+        return out
+
+    with (
+        patch.object(ResearchDatasetManager, "list_snapshots", _patched_list),
+        pytest.raises(PermissionError, match="EXTENDED_LIVE_COLLECTION"),
+    ):
+        prepare_s5_research_dataset(
+            tmp_path, target_symbol="EURUSD", m1_snapshot_id=m1_id, s5_snapshot_ids=[s5_id]
+        )

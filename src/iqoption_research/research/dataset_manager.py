@@ -119,6 +119,9 @@ def gap_aware_development_eligible(report: Mapping[str, Any] | None) -> bool:
         return False
     if "AUTHENTIC_BROKER_COLLECTION" not in (report.get("provenance_status") or []):
         return False
+    tf_sec = int(report.get("timeframe_seconds") or 60)
+    if tf_sec <= 0:
+        return False
     confirmed_gaps = 0
     sunday_reopen_gaps = 0
     for gap in report.get("coverage_gaps") or []:
@@ -127,9 +130,15 @@ def gap_aware_development_eligible(report: Mapping[str, Any] | None) -> bool:
             if classification != COVERAGE_CLASSIFIED_UNEXPLAINED:
                 return False
             unexplained_list = gap.get("unexplained_source_gaps") or []
-            if len(unexplained_list) != unexplained_cnt or not all(
-                _is_sunday_reopen_boundary_gap(item) for item in unexplained_list
-            ):
+            accounted_bars = 0
+            for item in unexplained_list:
+                if not _is_sunday_reopen_boundary_gap(item):
+                    return False
+                span = int(item["to_ts"]) - int(item["from_ts"])
+                if span % tf_sec != 0:
+                    return False
+                accounted_bars += span // tf_sec
+            if accounted_bars != unexplained_cnt:
                 return False
             sunday_reopen_gaps += unexplained_cnt
         confirmed_gaps += len(gap.get("confirmed_source_gaps") or [])

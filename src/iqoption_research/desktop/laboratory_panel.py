@@ -2269,12 +2269,13 @@ class ModelLaboratoryPanel:
         s5_min_ts = min(s.manifest.from_ts for s in s5_snaps)
         s5_max_ts = max(s.manifest.to_ts for s in s5_snaps)
 
-        # Collect verified overlapping M1 snapshots (preferring dev_filtered for R1 + R2 snapshots)
+        # Collect verified overlapping M1 snapshots (excluding mixed EXTENDED_LIVE_COLLECTION provenance)
         m1_candidates = [
             s
             for s in all_snaps
             if s.manifest.symbol == target_symbol
             and s.manifest.candle_size_seconds == 60
+            and int((s.manifest.provenance_breakdown or {}).get("EXTENDED_LIVE_COLLECTION", 0)) == 0
             and s.manifest.to_ts >= s5_min_ts
             and s.manifest.from_ts <= s5_max_ts
         ]

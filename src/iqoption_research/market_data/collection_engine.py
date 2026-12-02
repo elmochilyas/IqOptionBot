@@ -1718,6 +1718,7 @@ class HistoricalCollectionCoordinator:
                 "job_id": job_id,
                 "symbol": ckpt.symbol,
                 "status": ckpt.status,
+                "timeframe_seconds": ckpt.timeframe_seconds,
                 "verified": verified,
                 "requested_from_utc": datetime.fromtimestamp(
                     ckpt.requested_from_ts, UTC

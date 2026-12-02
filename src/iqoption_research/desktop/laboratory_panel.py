@@ -32,6 +32,7 @@ from iqoption_research.ml.forward_evaluation import (
     freeze_reference_model,
     list_frozen_forward_models,
 )
+from iqoption_research.ml.high_res_comparison import HighResComparisonReport
 from iqoption_research.ml.laboratory import (
     ExperimentConfig,
     ExperimentResult,
@@ -217,6 +218,26 @@ class ModelLaboratoryPanel:
             h_row, text="Run Multi-Asset Arm A/B", command=self._run_multi_asset_ab
         )
         self.btn_multi_asset_ab.pack(side="left", padx=(6, 0))
+
+        hr_row = ttk.Frame(hyp_frame)
+        hr_row.pack(fill="x", pady=(6, 0))
+        ttk.Label(hr_row, text="High-Res S5 Research:").pack(side="left", padx=(0, 6))
+        self.hr_target_combo = ttk.Combobox(
+            hr_row,
+            values=["EURUSD", "EURUSD_OP"],
+            state="readonly",
+            width=12,
+        )
+        self.hr_target_combo.current(0)
+        self.hr_target_combo.pack(side="left", padx=(0, 6))
+        self.btn_prepare_s5_dataset = ttk.Button(
+            hr_row, text="Prepare S5 Dataset", command=self._prepare_s5_research_dataset
+        )
+        self.btn_prepare_s5_dataset.pack(side="left", padx=(0, 6))
+        self.btn_high_res_abc = ttk.Button(
+            hr_row, text="Run High-Res Arm A/B/C", command=self._run_high_res_abc
+        )
+        self.btn_high_res_abc.pack(side="left")
 
         self.hypothesis_summary_label = ttk.Label(
             hyp_frame, text="", wraplength=1040, justify="left"
@@ -912,6 +933,45 @@ class ModelLaboratoryPanel:
                     "\n".join(lines[1:]),
                 )
 
+            elif isinstance(result, HighResComparisonReport):
+                self.btn_start_train.state(["!disabled"])
+                self.btn_run_suite.state(["!disabled"])
+                if getattr(self, "btn_multi_asset_ab", None) is not None:
+                    self.btn_multi_asset_ab.state(["!disabled"])
+                if getattr(self, "btn_high_res_abc", None) is not None:
+                    self.btn_high_res_abc.state(["!disabled"])
+                self.btn_cancel_train.state(["disabled"])
+                self.train_progress["value"] = 100
+                self.train_status_label.configure(
+                    text=f"High-Res Arm A/B/C Complete: {result.comparison_id} | {result.verdict}"
+                )
+                lines = [
+                    "\n>>> High-Resolution Arm A/B/C Comparison Complete!",
+                    f"Comparison ID: {result.comparison_id}",
+                    f"Dataset: {result.dataset_id} ({result.target_symbol})",
+                    f"Eligible M1 Observations: {result.eligible_observations:,}",
+                    f"Sufficiency Tier: {result.sufficiency.get('overall_tier', '--')}",
+                    f"Verdict: {result.verdict}",
+                    f"Saved Report: {result.report_path}",
+                ]
+                for w in result.sufficiency.get("warnings", []):
+                    lines.append(f"  [WARNING] {w}")
+                for row in result.rows:
+                    c_part = (
+                        f" | Arm C (AUC={row.arm_c.roc_auc:.4f}, Brier={row.arm_c.brier_score:.5f}, "
+                        f"Holm_p={row.holm_p_c_vs_a})"
+                        if row.arm_c is not None
+                        else ""
+                    )
+                    lines.append(
+                        f"  {row.model_family}: "
+                        f"Arm A (AUC={row.arm_a.roc_auc:.4f}, Brier={row.arm_a.brier_score:.5f}) | "
+                        f"Arm B (AUC={row.arm_b.roc_auc:.4f}, Brier={row.arm_b.brier_score:.5f}, "
+                        f"Holm_p={row.holm_p_b_vs_a}){c_part}"
+                    )
+                self._append_log(self.train_log_text, "\n".join(lines) + "\n")
+                messagebox.showinfo("High-Resolution Arm A/B/C Complete", "\n".join(lines[1:]))
+
         except Exception as exc:  # noqa: BLE001
             self.btn_prepare_snapshot.state(["!disabled"])
             self.btn_audit_data.state(["!disabled"])
@@ -919,6 +979,8 @@ class ModelLaboratoryPanel:
             self.btn_run_suite.state(["!disabled"])
             if getattr(self, "btn_multi_asset_ab", None) is not None:
                 self.btn_multi_asset_ab.state(["!disabled"])
+            if getattr(self, "btn_high_res_abc", None) is not None:
+                self.btn_high_res_abc.state(["!disabled"])
             self.btn_cancel_train.state(["disabled"])
             self.train_status_label.configure(text=f"Failed: {type(exc).__name__}: {exc}")
             self._append_log(self.train_log_text, f"\n[ERROR] {type(exc).__name__}: {exc}")
@@ -2040,6 +2102,173 @@ class ModelLaboratoryPanel:
                 self.root, chosen.aligned_dataset_id, purpose="DEVELOPMENT"
             )
             return run_controlled_multi_asset_comparison(
+                self.root,
+                bundle,
+                progress_callback=_progress_cb,
+                cancel_check=lambda: self.is_cancelled,
+            )
+
+        self.active_future = self.dashboard.executor.submit(_bg)
+
+    def _prepare_s5_research_dataset(self) -> None:
+        """Prepare a reproducible S5 + M1 research bundle and inspect sufficiency."""
+        from iqoption_research.market_data.cross_resolution import (
+            select_best_cross_resolution_snapshots,
+        )
+        from iqoption_research.research.dataset_manager import ResearchDatasetManager
+        from iqoption_research.research.high_res_dataset import prepare_s5_research_dataset
+
+        target_symbol = self.hr_target_combo.get().strip() or "EURUSD"
+        mgr = ResearchDatasetManager(self.root)
+        all_snaps = mgr.list_snapshots()
+        s5_ids = [
+            s.manifest.snapshot_id
+            for s in all_snaps
+            if s.manifest.symbol == target_symbol and s.manifest.candle_size_seconds == 5
+        ]
+        if not s5_ids:
+            messagebox.showinfo(
+                "No S5 Snapshots",
+                f"No verified 5-second snapshots found for {target_symbol}.",
+            )
+            return
+
+        selected_m1 = self.snapshot_combo.get().strip()
+        m1_snap = next(
+            (
+                s
+                for s in all_snaps
+                if s.manifest.snapshot_id == selected_m1
+                and s.manifest.symbol == target_symbol
+                and s.manifest.candle_size_seconds == 60
+            ),
+            None,
+        )
+        if m1_snap is not None:
+            m1_id = m1_snap.manifest.snapshot_id
+        else:
+            try:
+                _, m1_id, _ = select_best_cross_resolution_snapshots(
+                    self.root, symbol=target_symbol
+                )
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("M1 Reference Missing", str(exc))
+                return
+
+        aux_op_s5_ids = (
+            [
+                s.manifest.snapshot_id
+                for s in all_snaps
+                if s.manifest.symbol == "EURUSD_OP" and s.manifest.candle_size_seconds == 5
+            ]
+            if target_symbol == "EURUSD"
+            else []
+        )
+
+        try:
+            bundle = prepare_s5_research_dataset(
+                self.root,
+                target_symbol=target_symbol,
+                m1_snapshot_id=m1_id,
+                s5_snapshot_ids=s5_ids,
+                aux_op_s5_snapshot_ids=aux_op_s5_ids,
+                purpose="DEVELOPMENT",
+            )
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("S5 Dataset Preparation Error", f"{type(exc).__name__}: {exc}")
+            return
+
+        m = bundle.manifest
+        suff = m.sufficiency
+        msg = (
+            f"Prepared High-Res Dataset: {m.dataset_id}\n"
+            f"Target: {m.target_symbol} (M1={m.m1_snapshot_id})\n"
+            f"Unique S5 Candles: {m.s5_unique_count:,} (duplicates={m.s5_duplicate_count}, "
+            f"conflicts={m.s5_conflict_count})\n"
+            f"Complete M1/S5 Groups: {m.complete_m1_s5_groups:,} across {m.distinct_trading_days} days\n"
+            f"Reservations: {m.reservation_breakdown}\n"
+            f"Sufficiency Tier: {suff.get('overall_tier')}\n"
+        )
+        if suff.get("warnings"):
+            msg += "\nWarnings:\n- " + "\n- ".join(suff["warnings"])
+        self._append_log(self.train_log_text, f"\n[HIGH-RES DATASET]\n{msg}\n")
+        messagebox.showinfo("High-Res S5 Dataset Prepared", msg)
+
+    def _run_high_res_abc(self) -> None:
+        """Run operator-controlled Arm A/B/C high-resolution comparison via Experiment Runner."""
+        import time
+
+        from iqoption_research.ml.high_res_comparison import (
+            HIGH_RES_MODEL_FAMILIES,
+            run_controlled_high_res_comparison,
+        )
+        from iqoption_research.research.high_res_dataset import (
+            list_s5_research_datasets,
+            load_s5_research_dataset,
+        )
+
+        if self.busy():
+            messagebox.showwarning("Busy", "Another laboratory task is currently running.")
+            return
+
+        target_symbol = self.hr_target_combo.get().strip() or "EURUSD"
+        manifests = [
+            m for m in list_s5_research_datasets(self.root) if m.target_symbol == target_symbol
+        ]
+        if not manifests:
+            messagebox.showinfo(
+                "No High-Res S5 Dataset",
+                f"Click 'Prepare S5 Dataset' for {target_symbol} first.",
+            )
+            return
+
+        chosen = manifests[-1]
+        suff = chosen.sufficiency
+        warnings_txt = (
+            "\nWarnings:\n- " + "\n- ".join(suff.get("warnings", []))
+            if suff.get("warnings")
+            else ""
+        )
+        confirm_msg = (
+            f"High-Res Dataset: {chosen.dataset_id}\n"
+            f"Target: {chosen.target_symbol} | Complete M1/S5 Groups: {chosen.complete_m1_s5_groups:,}\n"
+            f"Distinct Days: {chosen.distinct_trading_days} | Tier: {suff.get('overall_tier')}\n"
+            f"Models: {', '.join(HIGH_RES_MODEL_FAMILIES)}\n"
+            f"Horizon: H1 | Calibration: sigmoid | Threshold: 0.55{warnings_txt}\n\n"
+            "Proceed to Experiment Runner and execute High-Res Arm A/B/C comparison?"
+        )
+        if not messagebox.askyesno("Confirm High-Res Arm A/B/C Comparison", confirm_msg):
+            return
+
+        self.sub_notebook.select(1)
+        self.is_cancelled = False
+        self.btn_start_train.state(["disabled"])
+        self.btn_run_suite.state(["disabled"])
+        if getattr(self, "btn_multi_asset_ab", None) is not None:
+            self.btn_multi_asset_ab.state(["disabled"])
+        if getattr(self, "btn_high_res_abc", None) is not None:
+            self.btn_high_res_abc.state(["disabled"])
+        self.btn_cancel_train.state(["!disabled"])
+        self.train_progress["value"] = 0
+        self.train_status_label.configure(
+            text=f"Starting High-Res Arm A/B/C on {chosen.dataset_id}..."
+        )
+        self._append_log(
+            self.train_log_text,
+            f"\n[HIGH-RES ARM A/B/C] Dataset: {chosen.dataset_id} "
+            f"(groups={chosen.complete_m1_s5_groups:,}, tier={suff.get('overall_tier')})\n",
+        )
+
+        started_mono = time.monotonic()
+        self._pending_ab_progress.clear()
+
+        def _progress_cb(step: int, total: int, model_family: str, arm_name: str) -> None:
+            elapsed = time.monotonic() - started_mono
+            self._pending_ab_progress.append((step, total, model_family, arm_name, elapsed))
+
+        def _bg() -> HighResComparisonReport:
+            bundle = load_s5_research_dataset(self.root, chosen.dataset_id, purpose="DEVELOPMENT")
+            return run_controlled_high_res_comparison(
                 self.root,
                 bundle,
                 progress_callback=_progress_cb,

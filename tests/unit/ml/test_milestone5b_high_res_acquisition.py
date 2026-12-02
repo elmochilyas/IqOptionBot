@@ -26,6 +26,8 @@ from iqoption_research.connectors.iqoption.protocol import (
 )
 from iqoption_research.desktop.collection_center_panel import CollectionCenterPanel
 from iqoption_research.market_data.cross_resolution import (
+    list_compatible_m1_references,
+    select_best_cross_resolution_snapshots,
     verify_5s_snapshot_against_m1_snapshot,
     verify_5s_to_m1_consistency,
 )
@@ -241,6 +243,149 @@ def test_5s_to_m1_cross_resolution_consistency_and_mismatch(tmp_path: Path) -> N
         verify_5s_snapshot_against_m1_snapshot(
             tmp_path, s5_snap.manifest.snapshot_id, m1_snap.manifest.snapshot_id
         )
+
+    # Disjoint M1 -> matched=0 and discrepancy metrics are None (N/A), never 0.0
+    disjoint_m1 = [
+        Candle(
+            active_id=1,
+            symbol="EURUSD",
+            size=CandleSize.MIN_1,
+            from_ts=c.from_ts - 86400,
+            to_ts=c.to_ts - 86400,
+            at_ts=c.at_ts,
+            open=c.open,
+            high=c.high,
+            low=c.low,
+            close=c.close,
+            volume=c.volume,
+            bid=c.bid,
+            ask=c.ask,
+        )
+        for c in m1
+    ]
+    no_ov = verify_5s_to_m1_consistency(s5, disjoint_m1, symbol="EURUSD")
+    assert no_ov["status"] == "NO_OVERLAPPING_COMPLETE_MINUTES"
+    assert no_ov["matched_minute_buckets"] == 0
+    for key in (
+        "max_open_diff",
+        "max_high_diff",
+        "max_low_diff",
+        "max_close_diff",
+        "max_ohlc_diff",
+        "mean_ohlc_diff",
+        "max_volume_diff",
+    ):
+        assert no_ov[key] is None
+
+
+def test_cross_resolution_overlap_selection_prefers_max_overlap_and_dev_filtered(
+    tmp_path: Path,
+) -> None:
+    from iqoption_research.market_data.catalog import DatasetCatalog
+
+    base_ts = 1764511200
+    s5: list[Candle] = []
+    m1_full: list[Candle] = []
+    m1_partial: list[Candle] = []
+    m1_disjoint: list[Candle] = []
+    for m in range(3):
+        m_ts = base_ts + m * 60
+        for k in range(12):
+            ts = m_ts + k * 5
+            op = 1.1000 + m * 0.001 + k * 0.0001
+            cl = op + 0.00005
+            s5.append(
+                Candle(
+                    active_id=1,
+                    symbol="EURUSD",
+                    size=CandleSize.SEC_5,
+                    from_ts=ts,
+                    to_ts=ts + 5,
+                    at_ts=ts * 1_000_000_000,
+                    open=op,
+                    high=cl + 0.0001,
+                    low=op - 0.0001,
+                    close=cl,
+                    volume=2.0,
+                    bid=op,
+                    ask=op,
+                )
+            )
+        bar = Candle(
+            active_id=1,
+            symbol="EURUSD",
+            size=CandleSize.MIN_1,
+            from_ts=m_ts,
+            to_ts=m_ts + 60,
+            at_ts=m_ts * 1_000_000_000,
+            open=1.1000 + m * 0.001,
+            high=1.1000 + m * 0.001 + 11 * 0.0001 + 0.00015,
+            low=1.1000 + m * 0.001 - 0.0001,
+            close=1.1000 + m * 0.001 + 11 * 0.0001 + 0.00005,
+            volume=24.0,
+            bid=1.1000 + m * 0.001,
+            ask=1.1000 + m * 0.001,
+        )
+        m1_full.append(bar)
+        if m == 0:
+            m1_partial.append(bar)
+        m1_disjoint.append(
+            Candle(
+                active_id=1,
+                symbol="EURUSD",
+                size=CandleSize.MIN_1,
+                from_ts=m_ts - 86400,
+                to_ts=m_ts - 86400 + 60,
+                at_ts=(m_ts - 86400) * 1_000_000_000,
+                open=bar.open,
+                high=bar.high,
+                low=bar.low,
+                close=bar.close,
+                volume=bar.volume,
+                bid=bar.bid,
+                ask=bar.ask,
+            )
+        )
+
+    cat_dir = tmp_path / "data" / "datasets"
+    cat = DatasetCatalog(cat_dir / "catalog.db")
+    r_s5 = write_candles_parquet(s5, cat_dir, catalog=cat, source="iqoption_broker_collection")
+    r_disj = write_candles_parquet(
+        m1_disjoint, cat_dir, catalog=cat, source="iqoption_broker_collection"
+    )
+    r_part = write_candles_parquet(
+        m1_partial, cat_dir, catalog=cat, source="iqoption_broker_collection"
+    )
+    r_full = write_candles_parquet(
+        m1_full, cat_dir, catalog=cat, source="iqoption_broker_collection"
+    )
+
+    mgr = ResearchDatasetManager(tmp_path)
+    discovered = {s.source_id: s for s in mgr.discover_sources() if s.is_eligible}
+    snap_s5 = mgr.prepare_dataset([discovered[r_s5.dataset_id]])
+    snap_disj = mgr.prepare_dataset([discovered[r_disj.dataset_id]])
+    snap_part = mgr.prepare_dataset([discovered[r_part.dataset_id]])
+    snap_full = mgr.prepare_dataset(
+        [discovered[r_full.dataset_id]],
+        snapshot_id="rds_eurusd_m1_dev_filtered_test",
+    )
+
+    refs = list_compatible_m1_references(tmp_path, symbol="EURUSD")
+    ref_ids = [r["m1_snapshot_id"] for r in refs]
+    assert snap_disj.manifest.snapshot_id not in ref_ids
+    assert ref_ids == [snap_full.manifest.snapshot_id, snap_part.manifest.snapshot_id]
+    assert refs[0]["overlap_complete_minutes"] == 3
+    assert refs[1]["overlap_complete_minutes"] == 1
+
+    chosen_s5, chosen_m1, _ = select_best_cross_resolution_snapshots(tmp_path, symbol="EURUSD")
+    assert chosen_s5 == snap_s5.manifest.snapshot_id
+    assert chosen_m1 == snap_full.manifest.snapshot_id
+
+    # Explicit selection of partial M1 snapshot works
+    _, exp_m1, _ = select_best_cross_resolution_snapshots(
+        tmp_path, symbol="EURUSD", m1_snapshot_id=snap_part.manifest.snapshot_id
+    )
+    assert exp_m1 == snap_part.manifest.snapshot_id
 
 
 def test_live_observation_persists_all_records_and_preserves_bid_ask_presence(

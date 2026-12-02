@@ -184,20 +184,136 @@ def verify_5s_to_m1_consistency(
         "s5_misaligned_count": s5_misaligned,
         "m1_misaligned_count": m1_misaligned,
         "exact_ohlc_matches": exact_ohlc_matches,
-        "max_open_diff": max(open_diffs) if open_diffs else 0.0,
-        "max_high_diff": max(high_diffs) if high_diffs else 0.0,
-        "max_low_diff": max(low_diffs) if low_diffs else 0.0,
-        "max_close_diff": max(close_diffs) if close_diffs else 0.0,
-        "max_ohlc_diff": max(all_diffs) if all_diffs else 0.0,
-        "mean_ohlc_diff": (sum(all_diffs) / len(all_diffs)) if all_diffs else 0.0,
+        "max_open_diff": max(open_diffs) if matched_minutes else None,
+        "max_high_diff": max(high_diffs) if matched_minutes else None,
+        "max_low_diff": max(low_diffs) if matched_minutes else None,
+        "max_close_diff": max(close_diffs) if matched_minutes else None,
+        "max_ohlc_diff": max(all_diffs) if matched_minutes else None,
+        "mean_ohlc_diff": (sum(all_diffs) / len(all_diffs)) if matched_minutes else None,
         "volume_compared_count": volume_compared_count,
         "exact_volume_matches": exact_volume_matches,
-        "max_volume_diff": max_volume_diff,
+        "volume_discrepancies_count": volume_compared_count - exact_volume_matches,
+        "max_volume_diff": max_volume_diff if volume_compared_count else None,
         "s5_max_decimal_precision": s5_max_decimals,
         "m1_max_decimal_precision": m1_max_decimals,
         "precision_diff": abs(s5_max_decimals - m1_max_decimals),
         "sample_mismatches": sample_mismatches,
     }
+
+
+def _complete_s5_minute_buckets(s5_candles: Sequence[Any]) -> set[int]:
+    buckets: dict[int, set[int]] = {}
+    for item in s5_candles:
+        bar = _to_bar(item, 5)
+        minute_ts = (bar.from_ts // 60) * 60
+        buckets.setdefault(minute_ts, set()).add(bar.from_ts)
+    return {
+        m_ts for m_ts, ts_set in buckets.items() if all((m_ts + k * 5) in ts_set for k in range(12))
+    }
+
+
+def _active_id_set(candles: Sequence[Any]) -> set[int]:
+    ids: set[int] = set()
+    for c in candles:
+        aid = c.get("active_id") if isinstance(c, Mapping) else getattr(c, "active_id", None)
+        if aid is not None:
+            ids.add(int(aid))
+    return ids
+
+
+def list_compatible_m1_references(
+    root: Path,
+    *,
+    symbol: str,
+    s5_snapshot_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return verified M1 snapshots for `symbol` ranked by overlapping complete S5 minutes."""
+    manager = ResearchDatasetManager(root)
+    all_snaps = manager.list_snapshots()
+    s5_snaps = [
+        s for s in all_snaps if s.manifest.symbol == symbol and s.manifest.candle_size_seconds == 5
+    ]
+    if not s5_snaps:
+        return []
+
+    if s5_snapshot_id is not None:
+        chosen_s5 = next((s for s in s5_snaps if s.manifest.snapshot_id == s5_snapshot_id), None)
+        if chosen_s5 is None:
+            raise KeyError(f"5s snapshot not found for {symbol}: {s5_snapshot_id}")
+    else:
+        chosen_s5 = max(s5_snaps, key=lambda s: (s.manifest.created_at_utc, s.manifest.snapshot_id))
+
+    chosen_s5.verify_integrity()
+    s5_candles = chosen_s5.load_candles()
+    s5_active_ids = _active_id_set(s5_candles)
+    s5_complete_minutes = _complete_s5_minute_buckets(s5_candles)
+
+    candidates: list[dict[str, Any]] = []
+    for snap in all_snaps:
+        if snap.manifest.symbol != symbol or snap.manifest.candle_size_seconds != 60:
+            continue
+        if (
+            snap.manifest.to_ts < chosen_s5.manifest.from_ts
+            or snap.manifest.from_ts > chosen_s5.manifest.to_ts
+        ):
+            continue
+        try:
+            snap.verify_integrity()
+            m1_candles = snap.load_candles()
+        except Exception:  # noqa: BLE001, S112
+            continue
+        m1_active_ids = _active_id_set(m1_candles)
+        if s5_active_ids and m1_active_ids and s5_active_ids != m1_active_ids:
+            continue
+        m1_minutes = {_to_bar(c, 60).from_ts for c in m1_candles}
+        overlap_count = len(s5_complete_minutes & m1_minutes)
+        if overlap_count <= 0:
+            continue
+        candidates.append({
+            "s5_snapshot_id": chosen_s5.manifest.snapshot_id,
+            "m1_snapshot_id": snap.manifest.snapshot_id,
+            "symbol": symbol,
+            "active_ids": sorted(m1_active_ids),
+            "overlap_complete_minutes": overlap_count,
+            "is_dev_filtered": "dev_filtered" in snap.manifest.snapshot_id,
+            "total_candles_retained": snap.manifest.total_candles_retained,
+            "created_at_utc": snap.manifest.created_at_utc,
+        })
+
+    candidates.sort(
+        key=lambda c: (
+            c["overlap_complete_minutes"],
+            1 if c["is_dev_filtered"] else 0,
+            c["total_candles_retained"],
+            c["created_at_utc"],
+        ),
+        reverse=True,
+    )
+    return candidates
+
+
+def select_best_cross_resolution_snapshots(
+    root: Path,
+    *,
+    symbol: str,
+    s5_snapshot_id: str | None = None,
+    m1_snapshot_id: str | None = None,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Select verified S5 and M1 snapshots with identical symbol/active_id and max overlap."""
+    candidates = list_compatible_m1_references(root, symbol=symbol, s5_snapshot_id=s5_snapshot_id)
+    if not candidates:
+        raise ValueError(
+            f"No verified M1 snapshot for {symbol} has overlapping complete minutes with the S5 pilot."
+        )
+    chosen_s5_id = str(candidates[0]["s5_snapshot_id"])
+    if m1_snapshot_id is not None:
+        matched = next((c for c in candidates if c["m1_snapshot_id"] == m1_snapshot_id), None)
+        if matched is None:
+            raise ValueError(
+                f"Selected M1 snapshot {m1_snapshot_id} is not a verified overlapping reference for {symbol}."
+            )
+        return chosen_s5_id, m1_snapshot_id, candidates
+    return chosen_s5_id, str(candidates[0]["m1_snapshot_id"]), candidates
 
 
 def verify_5s_snapshot_against_m1_snapshot(
@@ -233,9 +349,18 @@ def verify_5s_snapshot_against_m1_snapshot(
 
     s5_snap.verify_integrity()
     m1_snap.verify_integrity()
+    s5_candles = s5_snap.load_candles()
+    m1_candles = m1_snap.load_candles()
+    s5_aids = _active_id_set(s5_candles)
+    m1_aids = _active_id_set(m1_candles)
+    if s5_aids and m1_aids and s5_aids != m1_aids:
+        raise ValueError(
+            "Cross-resolution comparison requires identical active_id; got "
+            f"{sorted(s5_aids)} vs {sorted(m1_aids)}."
+        )
     result = verify_5s_to_m1_consistency(
-        s5_snap.load_candles(),
-        m1_snap.load_candles(),
+        s5_candles,
+        m1_candles,
         symbol=s5_snap.manifest.symbol,
         tolerance=tolerance,
     )

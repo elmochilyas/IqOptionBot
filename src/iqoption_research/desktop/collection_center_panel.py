@@ -555,6 +555,9 @@ class CollectionCenterPanel:
             width=18,
         )
         self.combo_hr_asset.current(2)
+        self.combo_hr_asset.bind(
+            "<<ComboboxSelected>>", lambda _e: self._reset_cross_res_m1_choice()
+        )
         hr_frame.add(self.combo_hr_asset)
         self.combo_hr_duration = ttk.Combobox(
             hr_frame,
@@ -588,6 +591,15 @@ class CollectionCenterPanel:
                 width=24,
             )
         )
+        self.combo_hr_m1_ref = ttk.Combobox(
+            hr_frame,
+            values=["Auto (Max Overlap)"],
+            state="readonly",
+            width=34,
+            postcommand=self._refresh_cross_res_m1_choices,
+        )
+        self.combo_hr_m1_ref.current(0)
+        hr_frame.add(self.combo_hr_m1_ref)
         self.btn_hr_cross_res = hr_frame.add(
             ttk.Button(
                 hr_frame,
@@ -2048,29 +2060,53 @@ class CollectionCenterPanel:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _reset_cross_res_m1_choice(self) -> None:
+        if hasattr(self, "combo_hr_m1_ref"):
+            self.combo_hr_m1_ref["values"] = ["Auto (Max Overlap)"]
+            self.combo_hr_m1_ref.current(0)
+
+    def _refresh_cross_res_m1_choices(self) -> None:
+        if not hasattr(self, "combo_hr_m1_ref"):
+            return
+        aids = self._selected_hr_active_ids()
+        symbol = "EURUSD" if aids[0] == 1 else "EURUSD_OP"
+        from iqoption_research.market_data.cross_resolution import list_compatible_m1_references
+
+        try:
+            candidates = list_compatible_m1_references(self.coordinator.repo_root, symbol=symbol)
+        except Exception:  # noqa: BLE001
+            candidates = []
+        values = ["Auto (Max Overlap)"] + [
+            f"{c['m1_snapshot_id']} ({c['overlap_complete_minutes']}m)" for c in candidates
+        ]
+        current = self.combo_hr_m1_ref.get()
+        self.combo_hr_m1_ref["values"] = values
+        if current not in values:
+            self.combo_hr_m1_ref.current(0)
+
     def _verify_cross_resolution(self) -> None:
-        """Compare latest verified 5s snapshot against latest verified M1 snapshot for selected symbol."""
+        """Compare verified 5s snapshot against compatible verified M1 snapshot for selected symbol."""
         aids = self._selected_hr_active_ids()
         symbol = "EURUSD" if aids[0] == 1 else "EURUSD_OP"
         from iqoption_research.market_data.cross_resolution import (
+            select_best_cross_resolution_snapshots,
             verify_5s_snapshot_against_m1_snapshot,
         )
         from iqoption_research.market_data.high_res_diagnostics import save_high_res_evidence
-        from iqoption_research.research.dataset_manager import ResearchDatasetManager
 
-        mgr = ResearchDatasetManager(self.coordinator.repo_root)
-        snaps = [s for s in mgr.list_snapshots() if s.manifest.symbol == symbol]
-        s5_snaps = [s for s in snaps if s.manifest.candle_size_seconds == 5]
-        m1_snaps = [s for s in snaps if s.manifest.candle_size_seconds == 60]
-        if not s5_snaps or not m1_snaps:
-            messagebox.showwarning(
-                "Snapshots Missing",
-                f"Need both a verified 5s snapshot and a verified M1 snapshot for {symbol}.",
-            )
-            return
-        s5_id = s5_snaps[-1].manifest.snapshot_id
-        m1_id = m1_snaps[-1].manifest.snapshot_id
+        selected_ref = (
+            self.combo_hr_m1_ref.get().strip() if hasattr(self, "combo_hr_m1_ref") else ""
+        )
+        explicit_m1_id: str | None = None
+        if selected_ref and not selected_ref.startswith("Auto"):
+            explicit_m1_id = selected_ref.split(" (", 1)[0].strip()
+
         try:
+            s5_id, m1_id, _ = select_best_cross_resolution_snapshots(
+                self.coordinator.repo_root,
+                symbol=symbol,
+                m1_snapshot_id=explicit_m1_id,
+            )
             res = verify_5s_snapshot_against_m1_snapshot(self.coordinator.repo_root, s5_id, m1_id)
             out_path = save_high_res_evidence(
                 self.coordinator.repo_root, res, prefix="cross_resolution"
@@ -2079,10 +2115,11 @@ class CollectionCenterPanel:
             self._log(f"Cross-resolution check failed: {exc}")
             messagebox.showerror("Cross-Resolution Error", str(exc))
             return
+        max_diff_disp = "N/A" if res["max_ohlc_diff"] is None else res["max_ohlc_diff"]
         self._log(
             f"Cross-resolution {symbol} ({s5_id} vs {m1_id}): status={res['status']} | "
             f"matched={res['matched_minute_buckets']} | exact={res['exact_ohlc_matches']} | "
-            f"max_diff={res['max_ohlc_diff']} -> {out_path}"
+            f"max_diff={max_diff_disp} -> {out_path}"
         )
 
     def _observe_live_candle_updates(self) -> None:

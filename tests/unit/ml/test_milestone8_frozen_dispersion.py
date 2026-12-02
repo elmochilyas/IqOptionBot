@@ -21,8 +21,10 @@ from iqoption_research.ml.forward_evaluation import (
 )
 from iqoption_research.ml.frozen_dispersion_evaluation import (
     DispersionReferenceSpec,
+    amend_dispersion_prospective_cutoff,
     evaluate_dispersion_forward_incremental,
     freeze_dispersion_reference,
+    resolve_effective_prospective_cutoff,
 )
 from iqoption_research.ml.prediction_evidence import load_trial_predictions_parquet
 from iqoption_research.research.dataset_manager import ResearchDatasetManager
@@ -37,8 +39,8 @@ def _build_dev_and_fresh_datasets(tmp_path: Path) -> tuple[str, str]:
     # Dev window: 2026-12-01T00:00:00Z .. +300m (strictly inside R2, before R3)
     dev_base = int(datetime(2026, 12, 1, 0, 0, tzinfo=UTC).timestamp())
     s5_dev, m1_dev = _synthetic_s5_and_m1(dev_base, 300)
-    # Fresh window: starts 2026-12-01T10:00:00Z .. +240m (strictly after dev cutoff)
-    fresh_base = int(datetime(2026, 12, 1, 10, 0, tzinfo=UTC).timestamp())
+    # Fresh window: 2026-12-03T00:00:00Z .. +240m (strictly after current UTC freeze time & inside R2)
+    fresh_base = int(datetime(2026, 12, 3, 0, 0, tzinfo=UTC).timestamp())
     s5_fr, m1_fr = _synthetic_s5_and_m1(fresh_base, 240)
 
     cat = DatasetCatalog(tmp_path / "data" / "datasets" / "catalog.db")
@@ -115,7 +117,28 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(tmp_path: Path) ->
         "historical_mean",
     }
 
-    # 7. Tamper detection on artifact.joblib
+    # 7. Cutoff amendment + tamper detection on cutoff_amendment.json and artifact.joblib
+    new_cutoff = int(datetime(2026, 12, 4, 0, 0, tzinfo=UTC).timestamp())
+    amend = amend_dispersion_prospective_cutoff(tmp_path, vol_man["frozen_model_id"], new_cutoff)
+    eff_ts, loaded_amend = resolve_effective_prospective_cutoff(
+        Path(vol_man["bundle_dir"]), vol_man
+    )
+    assert eff_ts == new_cutoff
+    assert loaded_amend is not None and loaded_amend["amendment_sha256"] == amend["amendment_sha256"]
+
+    # Fresh 2026-12-03 data is now rejected by amended 2026-12-04 cutoff
+    post_amend = evaluate_dispersion_forward_incremental(
+        tmp_path, vol_man["frozen_model_id"], fresh_id
+    )
+    assert post_amend["newly_evaluated_count"] == 0
+    assert post_amend["excluded_before_cutoff_count"] > 0
+
+    amend_path = Path(vol_man["bundle_dir"]) / "cutoff_amendment.json"
+    amend_path.write_text(amend_path.read_text(encoding="utf-8").replace("2026", "2027"), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        resolve_effective_prospective_cutoff(Path(vol_man["bundle_dir"]), vol_man)
+    amend_path.unlink()
+
     art_path = Path(vol_man["bundle_dir"]) / "artifact.joblib"
     art_path.write_bytes(b"corrupted")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):

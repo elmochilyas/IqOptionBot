@@ -63,6 +63,89 @@ def _fingerprint_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _amendment_payload_sha256(payload: dict[str, Any]) -> str:
+    canonical = {k: v for k, v in payload.items() if k != "amendment_sha256"}
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def resolve_effective_prospective_cutoff(
+    bundle_dir: Path,
+    manifest: dict[str, Any],
+) -> tuple[int, dict[str, Any] | None]:
+    """Resolve the effective prospective cutoff timestamp and verify any cutoff amendment."""
+    train_target_end_ts = int(manifest["train_to_ts"]) + int(manifest["horizon_seconds"])
+    manifest_cutoff_ts = int(manifest["eval_cutoff_ts"])
+    created_ts = math.ceil(datetime.fromisoformat(str(manifest["created_at_utc"])).timestamp())
+    effective_ts = max(train_target_end_ts, manifest_cutoff_ts, created_ts)
+
+    ledger_path = bundle_dir / "access_ledger.json"
+    if ledger_path.is_file():
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        if ledger.get("eval_cutoff_ts") is not None:
+            effective_ts = max(effective_ts, int(ledger["eval_cutoff_ts"]))
+
+    amend_path = bundle_dir / "cutoff_amendment.json"
+    amendment: dict[str, Any] | None = None
+    if amend_path.is_file():
+        amendment = json.loads(amend_path.read_text(encoding="utf-8"))
+        expected_sha = str(amendment.get("amendment_sha256", ""))
+        actual_sha = _amendment_payload_sha256(amendment)
+        if not expected_sha or actual_sha != expected_sha:
+            raise ValueError(f"Cutoff amendment SHA-256 mismatch in {amend_path}")
+        manifest_sha = _sha256_file(bundle_dir / "manifest.json")
+        if str(amendment.get("manifest_sha256", "")) != manifest_sha:
+            raise ValueError(f"Cutoff amendment manifest_sha256 mismatch in {amend_path}")
+        effective_ts = max(effective_ts, int(amendment["effective_prospective_cutoff_ts"]))
+
+    return effective_ts, amendment
+
+
+def amend_dispersion_prospective_cutoff(
+    root: Path,
+    frozen_model_id: str,
+    effective_prospective_cutoff_ts: int,
+    *,
+    reason: str = "Enforce genuinely prospective post-freeze evaluation cutoff.",
+) -> dict[str, Any]:
+    """Write a separately checksummed cutoff amendment record without altering immutable manifests."""
+    bundle_dir = root / DEFAULT_FORWARD_MODELS_DIR / frozen_model_id
+    manifest_path = bundle_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Frozen dispersion manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("bundle_type") != "DISPERSION_REGRESSION":
+        raise ValueError(f"{frozen_model_id} is not a DISPERSION_REGRESSION bundle.")
+
+    created_ts = math.ceil(datetime.fromisoformat(str(manifest["created_at_utc"])).timestamp())
+    min_allowed = max(
+        int(manifest["train_to_ts"]) + int(manifest["horizon_seconds"]),
+        int(manifest["eval_cutoff_ts"]),
+        created_ts,
+    )
+    if effective_prospective_cutoff_ts < min_allowed:
+        raise ValueError(
+            f"Proposed cutoff {effective_prospective_cutoff_ts} precedes minimum prospective "
+            f"cutoff {min_allowed}."
+        )
+
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "frozen_model_id": frozen_model_id,
+        "manifest_sha256": _sha256_file(manifest_path),
+        "artifact_sha256": str(manifest["artifact_sha256"]),
+        "original_eval_cutoff_ts": int(manifest["eval_cutoff_ts"]),
+        "actual_freeze_ts": created_ts,
+        "effective_prospective_cutoff_ts": int(effective_prospective_cutoff_ts),
+        "reason": reason,
+        "created_at_utc": datetime.now(UTC).isoformat(),
+    }
+    payload["amendment_sha256"] = _amendment_payload_sha256(payload)
+    (bundle_dir / "cutoff_amendment.json").write_text(
+        json.dumps(payload, indent=2), encoding="utf-8"
+    )
+    return payload
+
+
 def freeze_dispersion_reference(
     root: Path,
     spec: DispersionReferenceSpec,
@@ -88,7 +171,8 @@ def freeze_dispersion_reference(
     decision_ts = ts + 60
     train_from_ts = int(decision_ts[0])
     train_to_ts = int(decision_ts[-1])
-    eval_cutoff_ts = train_to_ts + spec.horizon_seconds
+    created_dt = datetime.now(UTC)
+    eval_cutoff_ts = max(train_to_ts + spec.horizon_seconds, math.ceil(created_dt.timestamp()))
 
     scaler = StandardScaler()
     X_scaled = np.asarray(scaler.fit_transform(X), dtype=np.float64)
@@ -160,7 +244,7 @@ def freeze_dispersion_reference(
         "train_to_ts": train_to_ts,
         "eval_cutoff_ts": eval_cutoff_ts,
         "train_samples": len(y),
-        "created_at_utc": datetime.now(UTC).isoformat(),
+        "created_at_utc": created_dt.isoformat(),
         "is_exploratory_reference": True,
         "execution_authority": "NONE",
         "disposition": "NO_DEMONSTRATED_EDGE",
@@ -206,7 +290,7 @@ def evaluate_dispersion_forward_incremental(
 
     obj_str = str(manifest["objective"])
     horizon_s = int(manifest["horizon_seconds"])
-    eval_cutoff_ts = int(manifest["eval_cutoff_ts"])
+    eval_cutoff_ts, _ = resolve_effective_prospective_cutoff(bundle_dir, manifest)
 
     eval_bundle = load_s5_research_dataset(root, eval_dataset_id, purpose="DEVELOPMENT")
     cfg = MatrixExperimentConfig(

@@ -36,6 +36,7 @@ from iqoption_research.ml.frozen_dispersion_evaluation import (
     DispersionReferenceSpec,
     evaluate_dispersion_forward_incremental,
     freeze_dispersion_reference,
+    resolve_effective_prospective_cutoff,
 )
 from iqoption_research.ml.high_res_comparison import HighResComparisonReport
 from iqoption_research.ml.laboratory import (
@@ -2081,16 +2082,24 @@ class ModelLaboratoryPanel:
         if not m:
             return
         if m.get("bundle_type") == "DISPERSION_REGRESSION":
-            cutoff = datetime.fromtimestamp(int(m["eval_cutoff_ts"]), UTC).strftime(
-                "%Y-%m-%d %H:%M UTC"
+            bdir = self.root / DEFAULT_FORWARD_MODELS_DIR / fid
+            eff_ts, amendment = resolve_effective_prospective_cutoff(bdir, m)
+            eff_cutoff_str = datetime.fromtimestamp(eff_ts, UTC).strftime(
+                "%Y-%m-%d %H:%M:%S UTC"
             )
+            man_cutoff_str = datetime.fromtimestamp(int(m["eval_cutoff_ts"]), UTC).strftime(
+                "%Y-%m-%d %H:%M:%S UTC"
+            )
+            amend_note = " [AMENDED]" if amendment is not None else ""
             lines = [
                 f"FROZEN DISPERSION REFERENCE: {fid}",
                 f"Objective: {m.get('objective')} ({m.get('horizon_seconds')}s)  |  "
                 f"Exploratory Reference Only (NOT a promoted strategy)",
                 f"Artifact SHA-256: {str(m.get('artifact_sha256', ''))[:16]}...  |  "
                 f"Dev Dataset: {m.get('dataset_id')}  |  Train Samples: {m.get('train_samples')}",
-                f"Eval Cutoff (Strictly Post-Cutoff Required): {cutoff}",
+                f"Actual Freeze Time: {m.get('created_at_utc')}",
+                f"Manifest Cutoff: {man_cutoff_str}  |  "
+                f"Effective Prospective Cutoff: {eff_cutoff_str}{amend_note}",
                 f"Declared Benchmarks: {', '.join(m.get('declared_benchmarks', []))}",
                 f"Execution Authority: {m.get('execution_authority')}  |  Disposition: {m.get('disposition')}",
                 "",

@@ -583,6 +583,14 @@ class CollectionCenterPanel:
                 width=16,
             )
         )
+        self.btn_hr_retention = hr_frame.add(
+            ttk.Button(
+                hr_frame,
+                text="5s Retention (Nov 17-27)",
+                command=self._probe_s5_retention_and_plan,
+                width=22,
+            )
+        )
         self.btn_hr_live = hr_frame.add(
             ttk.Button(
                 hr_frame,
@@ -2055,6 +2063,92 @@ class CollectionCenterPanel:
                     self._finish_operation(generation)
                     self._log(f"5s depth probes failed: {err}")
                     messagebox.showerror("5s Depth Probe Error", err)
+
+                self._dispatch_to_ui(_err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _probe_s5_retention_and_plan(self) -> None:
+        """Operator-initiated Nov 17-27 S5 retention discovery + incremental acquisition plan."""
+        if self._reject_if_busy():
+            return
+        selected_account_label = self.combo_account.get()
+        selected_account_id = self._accounts_map.get(selected_account_label)
+        if not selected_account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Select an authorized vault account before running S5 retention discovery.",
+            )
+            return
+        aids = self._selected_hr_active_ids()
+        if not messagebox.askyesno(
+            "Confirm S5 Retention Discovery",
+            f"Run bounded (<=20 bars) S5 retention probes for Nov 17-27 on active_ids={aids}?\n"
+            "Read-only; builds incremental S5+M1 acquisition plan without touching R3.",
+        ):
+            return
+        generation = self._begin_operation("collection")
+        if generation is None:
+            return
+        self._cancel_requested = False
+        self._log(f"Starting Nov 17-27 S5 retention discovery (active_ids={aids})...")
+
+        def _worker() -> None:
+            import asyncio
+
+            from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+            from iqoption_research.market_data.high_res_diagnostics import (
+                build_s5_incremental_acquisition_plan,
+                run_s5_retention_discovery,
+                save_high_res_evidence,
+            )
+
+            async def _run() -> tuple[dict[str, Any], dict[str, Any], Path, Path]:
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True, account_id=selected_account_id
+                )
+                try:
+                    res = await run_s5_retention_discovery(
+                        client,
+                        active_ids=aids,
+                        cancel_check=lambda: self._cancel_requested,
+                    )
+                    plan = build_s5_incremental_acquisition_plan(
+                        self.coordinator.repo_root, retention_report=res
+                    )
+                    out_res = save_high_res_evidence(
+                        self.coordinator.repo_root, res, prefix="retention_5s_discovery"
+                    )
+                    out_plan = save_high_res_evidence(
+                        self.coordinator.repo_root, plan, prefix="s5_acquisition_plan"
+                    )
+                    return res, plan, out_res, out_plan
+                finally:
+                    await cleanup()
+
+            try:
+                res, _plan, out_res, out_plan = asyncio.run(_run())
+
+                def _done() -> None:
+                    if not self._finish_operation(generation):
+                        return
+                    self._log(f"S5 retention discovery {res['status']} -> {out_res}")
+                    for sym, s_info in res.get("retention_summary_by_symbol", {}).items():
+                        self._log(
+                            f"  {sym}: avail={s_info['available_windows']} | "
+                            f"unavail={s_info['unavailable_windows']} | "
+                            f"earliest={s_info['earliest_available_utc']}"
+                        )
+                    self._log(f"Incremental S5+M1 acquisition plan saved -> {out_plan}")
+
+                self._dispatch_to_ui(_done)
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+
+                def _err() -> None:
+                    self._finish_operation(generation)
+                    self._log(f"S5 retention discovery failed: {err}")
+                    messagebox.showerror("S5 Retention Error", err)
 
                 self._dispatch_to_ui(_err)
 

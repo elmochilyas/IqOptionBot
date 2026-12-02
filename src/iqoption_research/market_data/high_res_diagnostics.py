@@ -48,6 +48,15 @@ FIVE_SEC_DEPTH_PROBE_TIMESTAMPS: Final[tuple[tuple[str, str], ...]] = (
     ("nov_16", "2026-11-16T12:00:00+00:00"),
     ("nov_30", "2026-11-30T14:00:00+00:00"),
 )
+RETENTION_DISCOVERY_DATES: Final[tuple[tuple[str, str], ...]] = (
+    ("nov_17", "2026-11-17T12:00:00+00:00"),
+    ("nov_19", "2026-11-19T12:00:00+00:00"),
+    ("nov_23", "2026-11-23T12:00:00+00:00"),
+    ("nov_24", "2026-11-24T12:00:00+00:00"),
+    ("nov_25", "2026-11-25T12:00:00+00:00"),
+    ("nov_26", "2026-11-26T12:00:00+00:00"),
+    ("nov_27", "2026-11-27T12:00:00+00:00"),
+)
 FIVE_SEC_PILOT_START_UTC: Final[str] = "2026-11-30T14:00:00+00:00"
 FIVE_SEC_PILOT_END_UTC: Final[str] = "2026-11-30T16:00:00+00:00"
 
@@ -346,6 +355,177 @@ async def run_5s_depth_probes(
     report["probe_type"] = "5s_depth_probe"
     report["requested_timestamps"] = dict(FIVE_SEC_DEPTH_PROBE_TIMESTAMPS)
     return report
+
+
+async def run_s5_retention_discovery(
+    client: Any,
+    *,
+    active_ids: Sequence[int] = HIGH_RES_DIAGNOSTIC_ACTIVE_IDS,
+    count_per_request: int = HIGH_RES_DIAGNOSTIC_MAX_COUNT,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Probe Nov 17-27 completed market boundaries (<=20 S5 bars each) to map broker S5 retention."""
+    windows = [
+        (label, int(datetime.fromisoformat(iso_ts).timestamp()))
+        for label, iso_ts in RETENTION_DISCOVERY_DATES
+    ]
+    report = await run_high_res_historical_probes(
+        client,
+        custom_windows=windows,
+        active_ids=active_ids,
+        timeframes=(5,),
+        count=count_per_request,
+        progress_cb=progress_cb,
+        cancel_check=cancel_check,
+    )
+    by_symbol: dict[str, dict[str, Any]] = {}
+    for entry in report.get("results", []):
+        sym = str(entry.get("symbol") or "UNKNOWN")
+        st = str(entry.get("broker_status") or "UNKNOWN")
+        slot = by_symbol.setdefault(
+            sym,
+            {
+                "available_windows": [],
+                "unavailable_windows": [],
+                "error_windows": [],
+                "earliest_available_utc": None,
+                "latest_available_utc": None,
+            },
+        )
+        win = str(entry.get("window") or "")
+        if st == "VERIFIED_AVAILABLE":
+            slot["available_windows"].append(win)
+            req_ts = int(entry["requested_end_ts"])
+            iso = datetime.fromtimestamp(req_ts, UTC).isoformat()
+            if slot["earliest_available_utc"] is None or iso < slot["earliest_available_utc"]:
+                slot["earliest_available_utc"] = iso
+            if slot["latest_available_utc"] is None or iso > slot["latest_available_utc"]:
+                slot["latest_available_utc"] = iso
+        elif st == "EMPTY_RESPONSE":
+            slot["unavailable_windows"].append(win)
+        else:
+            slot["error_windows"].append({"window": win, "status": st, "error": entry.get("error")})
+
+    report["probe_type"] = "5s_retention_discovery"
+    report["requested_timestamps"] = dict(RETENTION_DISCOVERY_DATES)
+    report["retention_summary_by_symbol"] = by_symbol
+    return report
+
+
+def _subtract_covered_intervals(
+    req_start: int, req_end: int, covered: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    if req_end <= req_start:
+        return []
+    merged: list[tuple[int, int]] = []
+    for s, e in sorted(covered):
+        if e <= req_start or s >= req_end:
+            continue
+        cs, ce = max(req_start, s), min(req_end, e)
+        if merged and cs <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], ce))
+        else:
+            merged.append((cs, ce))
+    missing: list[tuple[int, int]] = []
+    cursor = req_start
+    for s, e in merged:
+        if s > cursor:
+            missing.append((cursor, s))
+        cursor = max(cursor, e)
+    if cursor < req_end:
+        missing.append((cursor, req_end))
+    return missing
+
+
+def build_s5_incremental_acquisition_plan(
+    root: Path,
+    *,
+    retention_report: dict[str, Any] | None = None,
+    target_start_utc: str | None = None,
+    target_end_utc: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Plan missing S5 + matching M1 intervals without recollecting verified data or touching R3."""
+    from iqoption_research.research.dataset_manager import ResearchDatasetManager
+    from iqoption_research.research.reservations import R2_END, R3_START
+
+    now_dt = now_utc or datetime.now(UTC)
+    safe_now_ts = (int(now_dt.timestamp()) - 120) // 60 * 60
+    r3_start_ts = int(datetime.fromisoformat(R3_START).timestamp())
+    r2_end_ts = int(datetime.fromisoformat(R2_END).timestamp())
+    max_allowed_end_ts = min(safe_now_ts, r2_end_ts, r3_start_ts)
+
+    end_ts = (
+        min(int(datetime.fromisoformat(target_end_utc).timestamp()), max_allowed_end_ts)
+        if target_end_utc
+        else max_allowed_end_ts
+    )
+
+    mgr = ResearchDatasetManager(root)
+    snaps = mgr.list_snapshots()
+    plans: dict[str, Any] = {}
+
+    for sym in ("EURUSD", "EURUSD_OP"):
+        sym_start_iso = target_start_utc
+        if sym_start_iso is None and retention_report is not None:
+            sym_start_iso = (
+                retention_report
+                .get("retention_summary_by_symbol", {})
+                .get(sym, {})
+                .get("earliest_available_utc")
+            )
+        if sym_start_iso is None:
+            sym_start_iso = "2026-11-30T00:00:00+00:00"
+        start_ts = int(datetime.fromisoformat(sym_start_iso).timestamp())
+
+        s5_covered = [
+            (s.manifest.from_ts, s.manifest.to_ts)
+            for s in snaps
+            if s.manifest.symbol == sym and s.manifest.candle_size_seconds == 5
+        ]
+        m1_covered = [
+            (s.manifest.from_ts, s.manifest.to_ts)
+            for s in snaps
+            if s.manifest.symbol == sym and s.manifest.candle_size_seconds == 60
+        ]
+        missing_s5 = _subtract_covered_intervals(start_ts, end_ts, s5_covered)
+        missing_m1 = _subtract_covered_intervals(start_ts, end_ts, m1_covered)
+        plans[sym] = {
+            "symbol": sym,
+            "active_id": 1 if sym == "EURUSD" else 1861,
+            "requested_start_utc": datetime.fromtimestamp(start_ts, UTC).isoformat(),
+            "safe_end_utc": datetime.fromtimestamp(end_ts, UTC).isoformat(),
+            "missing_s5_intervals": [
+                {
+                    "start_utc": datetime.fromtimestamp(s, UTC).isoformat(),
+                    "end_utc": datetime.fromtimestamp(e, UTC).isoformat(),
+                    "expected_s5_bars": (e - s) // 5,
+                }
+                for s, e in missing_s5
+            ],
+            "missing_m1_intervals": [
+                {
+                    "start_utc": datetime.fromtimestamp(s, UTC).isoformat(),
+                    "end_utc": datetime.fromtimestamp(e, UTC).isoformat(),
+                    "expected_m1_bars": (e - s) // 60,
+                }
+                for s, e in missing_m1
+            ],
+        }
+
+    return {
+        "planned_at_utc": now_dt.isoformat(),
+        "r3_excluded": True,
+        "safe_end_utc": datetime.fromtimestamp(end_ts, UTC).isoformat(),
+        "plans_by_symbol": plans,
+        "daily_incremental_workflow": [
+            "1. In Data Collection, set Start UTC to last verified snapshot end_utc and End UTC to now-2m (aligned to UTC minute, strictly < R3).",
+            "2. Collect M1 for EURUSD and EURUSD_OP (matching native M1 references), verify integrity, and register snapshots.",
+            "3. Switch Timeframe to 5 (S5 - 5 Seconds), select EURUSD + EURUSD_OP, and run backfill for the same completed window.",
+            "4. Run Verify 5s vs M1 for both instruments to confirm cross-resolution consistency before AI Research.",
+        ],
+    }
 
 
 @dataclass(frozen=True, slots=True)

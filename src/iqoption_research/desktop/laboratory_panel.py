@@ -245,6 +245,51 @@ class ModelLaboratoryPanel:
         self.hr_status_label = ttk.Label(hr_row, text="S5 Status: Idle", foreground="#555")
         self.hr_status_label.pack(side="left")
 
+        m6_row = ttk.Frame(hyp_frame)
+        m6_row.pack(fill="x", pady=(6, 0))
+        ttk.Label(m6_row, text="Milestone 6 Matrix:").pack(side="left", padx=(0, 6))
+        self.m6_objective_combo = ttk.Combobox(
+            m6_row,
+            values=[
+                "DIRECTIONAL",
+                "VOLATILITY",
+                "MAGNITUDE_SIGNED",
+                "MAGNITUDE_ABS",
+                "EVENT_CONDITIONED",
+            ],
+            state="readonly",
+            width=19,
+        )
+        self.m6_objective_combo.current(0)
+        self.m6_objective_combo.pack(side="left", padx=(0, 6))
+        self.m6_horizon_combo = ttk.Combobox(
+            m6_row,
+            values=["30", "60", "300", "900"],
+            state="readonly",
+            width=6,
+        )
+        self.m6_horizon_combo.current(1)
+        self.m6_horizon_combo.pack(side="left", padx=(0, 6))
+        self.m6_event_combo = ttk.Combobox(
+            m6_row,
+            values=[
+                "VOL_EXPANSION",
+                "VOL_COMPRESSION",
+                "STRONG_DIRECTIONAL",
+                "SHORT_TERM_REVERSAL",
+                "TRENDING_REGIME",
+                "RANGING_REGIME",
+            ],
+            state="readonly",
+            width=21,
+        )
+        self.m6_event_combo.current(0)
+        self.m6_event_combo.pack(side="left", padx=(0, 6))
+        self.btn_run_m6_matrix = ttk.Button(
+            m6_row, text="Run Matrix Objective", command=self._run_m6_matrix_objective
+        )
+        self.btn_run_m6_matrix.pack(side="left")
+
         self.hypothesis_summary_label = ttk.Label(
             hyp_frame, text="", wraplength=1040, justify="left"
         )
@@ -978,6 +1023,34 @@ class ModelLaboratoryPanel:
                 self._append_log(self.train_log_text, "\n".join(lines) + "\n")
                 messagebox.showinfo("High-Resolution Arm A/B/C Complete", "\n".join(lines[1:]))
 
+            elif (
+                isinstance(result, dict) and "outcome_tier" in result and "stopping_rule" in result
+            ):
+                self.btn_start_train.state(["!disabled"])
+                self.btn_run_suite.state(["!disabled"])
+                if getattr(self, "btn_multi_asset_ab", None) is not None:
+                    self.btn_multi_asset_ab.state(["!disabled"])
+                if getattr(self, "btn_high_res_abc", None) is not None:
+                    self.btn_high_res_abc.state(["!disabled"])
+                if getattr(self, "btn_run_m6_matrix", None) is not None:
+                    self.btn_run_m6_matrix.state(["!disabled"])
+                self.btn_cancel_train.state(["disabled"])
+                self.train_progress["value"] = 100
+                self.train_status_label.configure(
+                    text=f"Matrix Complete: {result['comparison_id']} | {result['outcome_tier']}"
+                )
+                lines = [
+                    "\n>>> Milestone 6 Matrix Objective Complete!",
+                    f"Comparison ID: {result['comparison_id']}",
+                    f"Dataset: {result['dataset_id']} ({result['target_symbol']})",
+                    f"Objective: {result['config']['objective']} | Horizon: {result['config']['horizon_seconds']}s",
+                    f"Outcome Tier: {result['outcome_tier']}",
+                    f"Stopping Rule: {result['stopping_rule']['stopping_action']}",
+                    f"Saved Report: {result['report_path']}",
+                ]
+                self._append_log(self.train_log_text, "\n".join(lines) + "\n")
+                messagebox.showinfo("Milestone 6 Matrix Complete", "\n".join(lines[1:]))
+
         except Exception as exc:  # noqa: BLE001
             self.btn_prepare_snapshot.state(["!disabled"])
             self.btn_audit_data.state(["!disabled"])
@@ -987,6 +1060,8 @@ class ModelLaboratoryPanel:
                 self.btn_multi_asset_ab.state(["!disabled"])
             if getattr(self, "btn_high_res_abc", None) is not None:
                 self.btn_high_res_abc.state(["!disabled"])
+            if getattr(self, "btn_run_m6_matrix", None) is not None:
+                self.btn_run_m6_matrix.state(["!disabled"])
             self.btn_cancel_train.state(["disabled"])
             self.train_status_label.configure(text=f"Failed: {type(exc).__name__}: {exc}")
             self._append_log(self.train_log_text, f"\n[ERROR] {type(exc).__name__}: {exc}")
@@ -2369,6 +2444,104 @@ class ModelLaboratoryPanel:
             return run_controlled_high_res_comparison(
                 self.root,
                 bundle,
+                progress_callback=_progress_cb,
+                cancel_check=lambda: self.is_cancelled,
+            )
+
+        self.active_future = self.dashboard.executor.submit(_bg)
+
+    def _run_m6_matrix_objective(self) -> None:
+        """Run one predefined Milestone 6 objective/horizon experiment via Experiment Runner."""
+        import time
+
+        from iqoption_research.ml.predictive_research_matrix import (
+            MatrixExperimentConfig,
+            ResearchObjective,
+            run_predictive_research_matrix_item,
+        )
+        from iqoption_research.research.high_res_dataset import (
+            list_s5_research_datasets,
+            load_s5_research_dataset,
+        )
+
+        if self.busy():
+            messagebox.showwarning("Busy", "Another laboratory task is currently running.")
+            return
+
+        target_symbol = self.hr_target_combo.get().strip() or "EURUSD"
+        manifests = [
+            m for m in list_s5_research_datasets(self.root) if m.target_symbol == target_symbol
+        ]
+        if not manifests:
+            messagebox.showinfo(
+                "No High-Res S5 Dataset",
+                f"Click 'Prepare S5 Dataset' for {target_symbol} first.",
+            )
+            return
+
+        preferred_id = getattr(self, "_last_prepared_hr_dataset_id", None)
+        chosen = next((m for m in manifests if m.dataset_id == preferred_id), manifests[-1])
+        obj = ResearchObjective(self.m6_objective_combo.get().strip() or "DIRECTIONAL")
+        horizon_s = int(self.m6_horizon_combo.get().strip() or "60")
+        ev_cond = (
+            self.m6_event_combo.get().strip()
+            if obj == ResearchObjective.EVENT_CONDITIONED
+            else None
+        )
+        cfg = MatrixExperimentConfig(
+            objective=obj,
+            horizon_seconds=horizon_s,
+            event_condition=ev_cond,
+            include_op_s5=bool(chosen.aux_op_s5_unique_count > 0),
+        )
+        suff = chosen.sufficiency
+        warnings_txt = (
+            "\nWarnings:\n- " + "\n- ".join(suff.get("warnings", []))
+            if suff.get("warnings")
+            else ""
+        )
+        if not messagebox.askyesno(
+            "Confirm Milestone 6 Matrix Run",
+            f"Dataset: {chosen.dataset_id} ({chosen.target_symbol})\n"
+            f"Objective: {obj.value} | Horizon: {horizon_s}s | Event: {ev_cond or 'N/A'}\n"
+            f"Sufficiency Tier: {suff.get('overall_tier')}{warnings_txt}\n\n"
+            "Proceed to Experiment Runner?",
+        ):
+            return
+
+        self.sub_notebook.select(1)
+        self.is_cancelled = False
+        self.btn_start_train.state(["disabled"])
+        self.btn_run_suite.state(["disabled"])
+        if getattr(self, "btn_multi_asset_ab", None) is not None:
+            self.btn_multi_asset_ab.state(["disabled"])
+        if getattr(self, "btn_high_res_abc", None) is not None:
+            self.btn_high_res_abc.state(["disabled"])
+        if getattr(self, "btn_run_m6_matrix", None) is not None:
+            self.btn_run_m6_matrix.state(["disabled"])
+        self.btn_cancel_train.state(["!disabled"])
+        self.train_progress["value"] = 0
+        self.train_status_label.configure(
+            text=f"Running M6 {obj.value} ({horizon_s}s) on {chosen.dataset_id}..."
+        )
+        started_mono = time.monotonic()
+        self._pending_ab_progress.clear()
+
+        def _progress_cb(step: int, total: int, model_family: str, arm_name: str) -> None:
+            self._pending_ab_progress.append((
+                step,
+                total,
+                model_family,
+                arm_name,
+                time.monotonic() - started_mono,
+            ))
+
+        def _bg() -> dict[str, Any]:
+            bundle = load_s5_research_dataset(self.root, chosen.dataset_id, purpose="DEVELOPMENT")
+            return run_predictive_research_matrix_item(
+                self.root,
+                bundle,
+                cfg,
                 progress_callback=_progress_cb,
                 cancel_check=lambda: self.is_cancelled,
             )

@@ -237,7 +237,13 @@ class ModelLaboratoryPanel:
         self.btn_high_res_abc = ttk.Button(
             hr_row, text="Run High-Res Arm A/B/C", command=self._run_high_res_abc
         )
-        self.btn_high_res_abc.pack(side="left")
+        self.btn_high_res_abc.pack(side="left", padx=(0, 6))
+        self.btn_open_s5_folder = ttk.Button(
+            hr_row, text="Open Dataset Folder", command=self._open_s5_dataset_folder
+        )
+        self.btn_open_s5_folder.pack(side="left", padx=(0, 8))
+        self.hr_status_label = ttk.Label(hr_row, text="S5 Status: Idle", foreground="#555")
+        self.hr_status_label.pack(side="left")
 
         self.hypothesis_summary_label = ttk.Label(
             hyp_frame, text="", wraplength=1040, justify="left"
@@ -2110,50 +2116,111 @@ class ModelLaboratoryPanel:
 
         self.active_future = self.dashboard.executor.submit(_bg)
 
-    def _prepare_s5_research_dataset(self) -> None:
-        """Prepare a reproducible S5 + M1 research bundle and inspect sufficiency."""
-        from iqoption_research.market_data.cross_resolution import (
-            select_best_cross_resolution_snapshots,
+    def _set_dataset_detail_text(self, text: str) -> None:
+        if getattr(self, "dataset_detail_text", None) is None:
+            return
+        self.dataset_detail_text.configure(state="normal")
+        self.dataset_detail_text.delete("1.0", "end")
+        self.dataset_detail_text.insert("1.0", text)
+        self.dataset_detail_text.configure(state="disabled")
+
+    def _open_s5_dataset_folder(self) -> None:
+        import os
+        import subprocess  # noqa: S404
+        import sys
+
+        from iqoption_research.research.high_res_dataset import (
+            DEFAULT_HIGH_RES_DATASETS_DIR,
+            list_s5_research_datasets,
         )
+
+        target_dir = getattr(self, "_last_prepared_hr_dataset_dir", None)
+        if target_dir is None or not Path(target_dir).is_dir():
+            target_symbol = self.hr_target_combo.get().strip() or "EURUSD"
+            manifests = [
+                m for m in list_s5_research_datasets(self.root) if m.target_symbol == target_symbol
+            ]
+            if manifests:
+                target_dir = self.root / DEFAULT_HIGH_RES_DATASETS_DIR / manifests[-1].dataset_id
+            else:
+                target_dir = self.root / DEFAULT_HIGH_RES_DATASETS_DIR
+        target_path = Path(target_dir)
+        target_path.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(str(target_path))  # noqa: S606
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target_path)])  # noqa: S603, S607
+        else:
+            subprocess.Popen(["xdg-open", str(target_path)])  # noqa: S603, S607
+
+    def _prepare_s5_research_dataset(self) -> None:
+        """Prepare a reproducible S5 + M1 research bundle and display full readiness report."""
         from iqoption_research.research.dataset_manager import ResearchDatasetManager
-        from iqoption_research.research.high_res_dataset import prepare_s5_research_dataset
+        from iqoption_research.research.high_res_dataset import (
+            DEFAULT_HIGH_RES_DATASETS_DIR,
+            prepare_s5_research_dataset,
+        )
 
         target_symbol = self.hr_target_combo.get().strip() or "EURUSD"
+        if getattr(self, "hr_status_label", None) is not None:
+            self.hr_status_label.configure(
+                text=f"S5 Status: Preparing {target_symbol}...", foreground="#17324d"
+            )
+        self._set_dataset_detail_text(
+            f"Preparing High-Resolution S5 Research Dataset for {target_symbol}...\n"
+        )
+        with contextlib.suppress(Exception):
+            self.dashboard.window.update_idletasks()
+
         mgr = ResearchDatasetManager(self.root)
         all_snaps = mgr.list_snapshots()
-        s5_ids = [
-            s.manifest.snapshot_id
+        s5_snaps = [
+            s
             for s in all_snaps
             if s.manifest.symbol == target_symbol and s.manifest.candle_size_seconds == 5
         ]
-        if not s5_ids:
+        if not s5_snaps:
+            if getattr(self, "hr_status_label", None) is not None:
+                self.hr_status_label.configure(
+                    text="S5 Status: FAILED (No S5)", foreground="#a82315"
+                )
             messagebox.showinfo(
                 "No S5 Snapshots",
                 f"No verified 5-second snapshots found for {target_symbol}.",
             )
             return
 
-        selected_m1 = self.snapshot_combo.get().strip()
-        m1_snap = next(
-            (
-                s
-                for s in all_snaps
-                if s.manifest.snapshot_id == selected_m1
-                and s.manifest.symbol == target_symbol
-                and s.manifest.candle_size_seconds == 60
+        s5_ids = [s.manifest.snapshot_id for s in s5_snaps]
+        s5_min_ts = min(s.manifest.from_ts for s in s5_snaps)
+        s5_max_ts = max(s.manifest.to_ts for s in s5_snaps)
+
+        # Collect verified overlapping M1 snapshots (preferring dev_filtered for R1 + R2 snapshots)
+        m1_candidates = [
+            s
+            for s in all_snaps
+            if s.manifest.symbol == target_symbol
+            and s.manifest.candle_size_seconds == 60
+            and s.manifest.to_ts >= s5_min_ts
+            and s.manifest.from_ts <= s5_max_ts
+        ]
+        m1_candidates.sort(
+            key=lambda s: (
+                1 if "dev_filtered" in s.manifest.snapshot_id else 0,
+                s.manifest.total_candles_retained,
+                s.manifest.created_at_utc,
             ),
-            None,
+            reverse=True,
         )
-        if m1_snap is not None:
-            m1_id = m1_snap.manifest.snapshot_id
-        else:
-            try:
-                _, m1_id, _ = select_best_cross_resolution_snapshots(
-                    self.root, symbol=target_symbol
+        m1_ids = [s.manifest.snapshot_id for s in m1_candidates]
+        if not m1_ids:
+            err_msg = f"No overlapping verified M1 snapshots found for {target_symbol}."
+            if getattr(self, "hr_status_label", None) is not None:
+                self.hr_status_label.configure(
+                    text="S5 Status: FAILED (No M1)", foreground="#a82315"
                 )
-            except Exception as exc:  # noqa: BLE001
-                messagebox.showerror("M1 Reference Missing", str(exc))
-                return
+            self._set_dataset_detail_text(f"Preparation FAILED: {err_msg}")
+            messagebox.showerror("M1 Reference Missing", err_msg)
+            return
 
         aux_op_s5_ids = (
             [
@@ -2169,28 +2236,56 @@ class ModelLaboratoryPanel:
             bundle = prepare_s5_research_dataset(
                 self.root,
                 target_symbol=target_symbol,
-                m1_snapshot_id=m1_id,
+                m1_snapshot_ids=m1_ids,
                 s5_snapshot_ids=s5_ids,
                 aux_op_s5_snapshot_ids=aux_op_s5_ids,
                 purpose="DEVELOPMENT",
             )
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("S5 Dataset Preparation Error", f"{type(exc).__name__}: {exc}")
+            err_txt = f"{type(exc).__name__}: {exc}"
+            if getattr(self, "hr_status_label", None) is not None:
+                self.hr_status_label.configure(text="S5 Status: FAILED", foreground="#a82315")
+            self._set_dataset_detail_text(f"High-Res S5 Preparation FAILED:\n{err_txt}")
+            messagebox.showerror("S5 Dataset Preparation Error", err_txt)
             return
 
         m = bundle.manifest
         suff = m.sufficiency
+        elig = int(suff.get("eligible_m1_decisions") or 0)
+        can_launch = elig >= 250
+        ds_dir = self.root / DEFAULT_HIGH_RES_DATASETS_DIR / m.dataset_id
+        self._last_prepared_hr_dataset_id = m.dataset_id
+        self._last_prepared_hr_dataset_dir = ds_dir
+
+        if getattr(self, "hr_status_label", None) is not None:
+            self.hr_status_label.configure(
+                text=f"S5 Status: READY ({m.dataset_id}, {elig:,} M1 ops)"
+                if can_launch
+                else f"S5 Status: BLOCKED ({elig} M1 ops)",
+                foreground="#1e6b20" if can_launch else "#b35900",
+            )
+
         msg = (
-            f"Prepared High-Res Dataset: {m.dataset_id}\n"
-            f"Target: {m.target_symbol} (M1={m.m1_snapshot_id})\n"
+            f"Status: {'PREPARED_READY' if can_launch else 'PREPARED_INSUFFICIENT'}\n"
+            f"Prepared Dataset ID: {m.dataset_id}\n"
+            f"Storage Location: {ds_dir}\n"
+            f"Target: {m.target_symbol} (active_id={m.target_active_id})\n"
+            f"M1 References ({len(m.m1_snapshot_ids)}): {', '.join(m.m1_snapshot_ids)}\n"
             f"Unique S5 Candles: {m.s5_unique_count:,} (duplicates={m.s5_duplicate_count}, "
             f"conflicts={m.s5_conflict_count})\n"
-            f"Complete M1/S5 Groups: {m.complete_m1_s5_groups:,} across {m.distinct_trading_days} days\n"
-            f"Reservations: {m.reservation_breakdown}\n"
+            f"Aux EURUSD_OP S5 Candles: {m.aux_op_s5_unique_count:,}\n"
+            f"Complete M1/S5 Groups: {m.complete_m1_s5_groups:,} | M1 Bars in Span: {m.m1_candle_count:,}\n"
+            f"Aligned Eligible M1 Decisions: {elig:,} across {m.distinct_trading_days} distinct days\n"
+            f"Reservations: R1={m.reservation_breakdown.get('R1', 0):,}, "
+            f"NOV30_UNCOVERED(excluded)={m.reservation_breakdown.get('NOV30_UNCOVERED', 0):,}, "
+            f"R2={m.reservation_breakdown.get('R2', 0):,}, "
+            f"R3={m.reservation_breakdown.get('R3', 0)}\n"
             f"Sufficiency Tier: {suff.get('overall_tier')}\n"
+            f"Can Launch Exploratory Comparison: {'YES' if can_launch else 'NO (need >=250 aligned decisions)'}\n"
         )
         if suff.get("warnings"):
             msg += "\nWarnings:\n- " + "\n- ".join(suff["warnings"])
+        self._set_dataset_detail_text(msg)
         self._append_log(self.train_log_text, f"\n[HIGH-RES DATASET]\n{msg}\n")
         messagebox.showinfo("High-Res S5 Dataset Prepared", msg)
 
@@ -2222,8 +2317,10 @@ class ModelLaboratoryPanel:
             )
             return
 
-        chosen = manifests[-1]
+        preferred_id = getattr(self, "_last_prepared_hr_dataset_id", None)
+        chosen = next((m for m in manifests if m.dataset_id == preferred_id), manifests[-1])
         suff = chosen.sufficiency
+        elig = int(suff.get("eligible_m1_decisions") or 0)
         warnings_txt = (
             "\nWarnings:\n- " + "\n- ".join(suff.get("warnings", []))
             if suff.get("warnings")
@@ -2231,8 +2328,9 @@ class ModelLaboratoryPanel:
         )
         confirm_msg = (
             f"High-Res Dataset: {chosen.dataset_id}\n"
-            f"Target: {chosen.target_symbol} | Complete M1/S5 Groups: {chosen.complete_m1_s5_groups:,}\n"
-            f"Distinct Days: {chosen.distinct_trading_days} | Tier: {suff.get('overall_tier')}\n"
+            f"Target: {chosen.target_symbol} | M1 Ref: {', '.join(chosen.m1_snapshot_ids or [chosen.m1_snapshot_id])}\n"
+            f"Aligned Eligible Decisions: {elig:,} | Distinct Days: {chosen.distinct_trading_days}\n"
+            f"Sufficiency Tier: {suff.get('overall_tier')}\n"
             f"Models: {', '.join(HIGH_RES_MODEL_FAMILIES)}\n"
             f"Horizon: H1 | Calibration: sigmoid | Threshold: 0.55{warnings_txt}\n\n"
             "Proceed to Experiment Runner and execute High-Res Arm A/B/C comparison?"

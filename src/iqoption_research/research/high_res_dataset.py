@@ -6,7 +6,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -128,6 +128,7 @@ class HighResDatasetManifest:
     sufficiency: dict[str, Any]
     source_fingerprints: dict[str, str]
     manifest_sha256: str
+    m1_snapshot_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -258,7 +259,8 @@ def prepare_s5_research_dataset(
     root: Path,
     *,
     target_symbol: str,
-    m1_snapshot_id: str,
+    m1_snapshot_id: str | None = None,
+    m1_snapshot_ids: Sequence[str] | None = None,
     s5_snapshot_ids: Sequence[str],
     aux_op_s5_snapshot_ids: Sequence[str] | None = None,
     purpose: str = "DEVELOPMENT",
@@ -268,31 +270,39 @@ def prepare_s5_research_dataset(
         raise ValueError(f"Unsupported S5 research target symbol: {target_symbol}")
     if not s5_snapshot_ids:
         raise ValueError("At least one S5 snapshot ID is required.")
+    resolved_m1_ids = list(m1_snapshot_ids or ([m1_snapshot_id] if m1_snapshot_id else []))
+    if not resolved_m1_ids:
+        raise ValueError("At least one M1 snapshot ID is required.")
 
     mgr = ResearchDatasetManager(root)
     all_snaps = {s.manifest.snapshot_id: s for s in mgr.list_snapshots()}
-    if m1_snapshot_id not in all_snaps:
-        raise KeyError(f"M1 snapshot not found: {m1_snapshot_id}")
-    m1_snap = all_snaps[m1_snapshot_id]
-    if m1_snap.manifest.symbol != target_symbol or m1_snap.manifest.candle_size_seconds != 60:
-        raise ValueError(
-            f"M1 snapshot {m1_snapshot_id} must match symbol={target_symbol} and size=60s."
-        )
-    if purpose.upper() == "DEVELOPMENT":
-        assert_development_snapshot_allowed(
-            root,
-            from_ts=m1_snap.manifest.from_ts,
-            to_ts=m1_snap.manifest.to_ts,
-            snapshot_id=m1_snapshot_id,
-            purpose=purpose,
-        )
-    m1_snap.verify_integrity()
-    m1_all = [c for c in m1_snap.load_candles() if c.is_complete]
+    m1_by_ts: dict[int, Candle] = {}
+    fingerprints: dict[str, str] = {}
+    for m1_id in resolved_m1_ids:
+        if m1_id not in all_snaps:
+            raise KeyError(f"M1 snapshot not found: {m1_id}")
+        m1_snap = all_snaps[m1_id]
+        if m1_snap.manifest.symbol != target_symbol or m1_snap.manifest.candle_size_seconds != 60:
+            raise ValueError(f"M1 snapshot {m1_id} must match symbol={target_symbol} and size=60s.")
+        if purpose.upper() == "DEVELOPMENT":
+            assert_development_snapshot_allowed(
+                root,
+                from_ts=m1_snap.manifest.from_ts,
+                to_ts=m1_snap.manifest.to_ts,
+                snapshot_id=m1_id,
+                purpose=purpose,
+            )
+        m1_snap.verify_integrity()
+        fingerprints[m1_id] = m1_snap.manifest.sha256_checksum
+        for c in m1_snap.load_candles():
+            if c.is_complete and c.from_ts not in m1_by_ts:
+                m1_by_ts[c.from_ts] = c
+    m1_all = [m1_by_ts[t] for t in sorted(m1_by_ts)]
 
-    s5_candles, dup_cnt, conf_cnt, missing_ints, fingerprints, target_aid = _merge_s5_snapshots(
+    s5_candles, dup_cnt, conf_cnt, missing_ints, s5_fps, target_aid = _merge_s5_snapshots(
         root, s5_snapshot_ids, expected_symbol=target_symbol, purpose=purpose
     )
-    fingerprints[m1_snapshot_id] = m1_snap.manifest.sha256_checksum
+    fingerprints.update(s5_fps)
 
     aux_candles: list[Candle] = []
     aux_ids = list(aux_op_s5_snapshot_ids or [])
@@ -304,12 +314,22 @@ def prepare_s5_research_dataset(
         )
         fingerprints.update(aux_fps)
 
-    # Filter M1 candles to the S5 span + check complete S5 groups
     if not s5_candles:
         raise ValueError("No valid S5 candles remaining after integrity/conflict checks.")
+    r1_s, r1_e = _iso_to_ts(R1_START), _iso_to_ts(R1_END)
+    unc_s, unc_e = _iso_to_ts(UNCOVERED_START), _iso_to_ts(UNCOVERED_END)
+    r2_s, r2_e = _iso_to_ts(R2_START), _iso_to_ts(R2_END)
+    r3_s, r3_e = _iso_to_ts(R3_START), _iso_to_ts(R3_END)
+
     s5_min_ts = s5_candles[0].from_ts
     s5_max_ts = s5_candles[-1].to_ts
-    m1_in_span = [c for c in m1_all if (s5_min_ts - 3600) <= c.from_ts <= s5_max_ts]
+    m1_in_span = [
+        c
+        for c in m1_all
+        if (s5_min_ts - 3600) <= c.from_ts <= s5_max_ts
+        and not (unc_s <= c.from_ts < unc_e)
+        and not (r3_s <= c.from_ts <= r3_e)
+    ]
 
     s5_buckets: dict[int, set[int]] = {}
     for c in s5_candles:
@@ -318,12 +338,6 @@ def prepare_s5_research_dataset(
         1 for m_ts, ts_set in s5_buckets.items() if all((m_ts + k * 5) in ts_set for k in range(12))
     )
     incomplete_groups = len(s5_buckets) - complete_groups
-
-    # Reservation breakdown on S5 candles
-    r1_s, r1_e = _iso_to_ts(R1_START), _iso_to_ts(R1_END)
-    unc_s, unc_e = _iso_to_ts(UNCOVERED_START), _iso_to_ts(UNCOVERED_END)
-    r2_s, r2_e = _iso_to_ts(R2_START), _iso_to_ts(R2_END)
-    r3_s, r3_e = _iso_to_ts(R3_START), _iso_to_ts(R3_END)
 
     res_counts = {"R1": 0, "NOV30_UNCOVERED": 0, "R2": 0, "R3": 0, "OTHER": 0}
     for c in s5_candles:
@@ -342,9 +356,28 @@ def prepare_s5_research_dataset(
     if purpose.upper() == "DEVELOPMENT" and res_counts["R3"] > 0:
         raise PermissionError("R3 candles are strictly prohibited in DEVELOPMENT datasets.")
 
-    days = len({datetime.fromtimestamp(c.from_ts, UTC).date().isoformat() for c in s5_candles})
+    # Compute actual aligned eligible M1 prediction opportunities (complete 300s S5 lookback + H1 target)
+    s5_ts_set = {c.from_ts for c in s5_candles}
+    aux_ts_set = {c.from_ts for c in aux_candles} if aux_candles else None
+    m1_by_from = {c.from_ts: c for c in m1_in_span}
+    aligned_eligible_ts: list[int] = []
+    for m1_c in m1_in_span:
+        if m1_c.from_ts < s5_min_ts:
+            continue
+        next_m1 = m1_by_from.get(m1_c.from_ts + 60)
+        if next_m1 is None or abs(next_m1.close - m1_c.close) <= 1e-12:
+            continue
+        decision_f = m1_c.to_ts
+        start_5s = decision_f - 300
+        if not all((start_5s + k * 5) in s5_ts_set for k in range(60)):
+            continue
+        if aux_ts_set is not None and not all((start_5s + k * 5) in aux_ts_set for k in range(60)):
+            continue
+        aligned_eligible_ts.append(m1_c.from_ts)
+
+    days = len({datetime.fromtimestamp(t, UTC).date().isoformat() for t in aligned_eligible_ts})
     suff = assess_s5_sufficiency(
-        eligible_m1_decisions=complete_groups,
+        eligible_m1_decisions=len(aligned_eligible_ts),
         distinct_trading_days=days,
         s5_candle_count=len(s5_candles),
     )
@@ -357,12 +390,14 @@ def prepare_s5_research_dataset(
     if aux_candles:
         _write_candles_flat(out_dir / "s5_aux_op.parquet", aux_candles)
 
+    primary_m1_id = resolved_m1_ids[0]
     base_manifest: dict[str, Any] = {
         "dataset_id": dataset_id,
         "created_at_utc": datetime.now(UTC).isoformat(),
         "target_symbol": target_symbol,
         "target_active_id": target_aid,
-        "m1_snapshot_id": m1_snapshot_id,
+        "m1_snapshot_id": primary_m1_id,
+        "m1_snapshot_ids": resolved_m1_ids,
         "s5_snapshot_ids": list(s5_snapshot_ids),
         "aux_op_s5_snapshot_ids": aux_ids,
         "m1_candle_count": len(m1_in_span),
@@ -384,7 +419,8 @@ def prepare_s5_research_dataset(
         created_at_utc=str(base_manifest["created_at_utc"]),
         target_symbol=target_symbol,
         target_active_id=target_aid,
-        m1_snapshot_id=m1_snapshot_id,
+        m1_snapshot_id=primary_m1_id,
+        m1_snapshot_ids=resolved_m1_ids,
         s5_snapshot_ids=list(s5_snapshot_ids),
         aux_op_s5_snapshot_ids=aux_ids,
         m1_candle_count=len(m1_in_span),

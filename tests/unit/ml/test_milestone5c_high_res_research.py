@@ -142,6 +142,7 @@ def test_s5_dataset_merge_sufficiency_and_r3_protection(tmp_path: Path) -> None:
     assert bundle.manifest.reservation_breakdown["R1"] > 0
     assert bundle.manifest.reservation_breakdown["NOV30_UNCOVERED"] > 0
     assert bundle.manifest.reservation_breakdown["R3"] == 0
+    assert bundle.manifest.sufficiency["eligible_m1_decisions"] < 60
     assert bundle.manifest.sufficiency["statistical_evaluation_ready"] is False
     assert bundle.manifest.sufficiency["warnings"]
 
@@ -172,7 +173,7 @@ def test_s5_dataset_merge_sufficiency_and_r3_protection(tmp_path: Path) -> None:
 def test_causal_s5_features_prefix_invariance_and_missing_component_rejection(
     tmp_path: Path,
 ) -> None:
-    base_ts = 1796054400
+    base_ts = 1796004000  # 2026-11-30T02:00:00Z (strictly inside R1)
     s5_eur, m1_eur = _synthetic_s5_and_m1(base_ts, 80, symbol="EURUSD", active_id=1)
     s5_op, _ = _synthetic_s5_and_m1(base_ts, 80, symbol="EURUSD_OP", active_id=1861)
 
@@ -225,7 +226,7 @@ def test_causal_s5_features_prefix_invariance_and_missing_component_rejection(
 
 
 def test_controlled_arm_abc_comparison_artifacts_and_cancellation(tmp_path: Path) -> None:
-    base_ts = 1796054400
+    base_ts = 1796004000  # 2026-11-30T02:00:00Z (strictly inside R1)
     s5_eur, m1_eur = _synthetic_s5_and_m1(base_ts, 420, symbol="EURUSD", active_id=1)
     s5_op, _ = _synthetic_s5_and_m1(base_ts, 420, symbol="EURUSD_OP", active_id=1861)
 
@@ -303,7 +304,7 @@ def test_exploratory_live_quote_audit_handles_zero_spread_absent_and_outage() ->
 
 
 def test_desktop_laboratory_high_res_callbacks(tmp_path: Path) -> None:
-    base_ts = 1796054400
+    base_ts = 1796004000  # 2026-11-30T02:00:00Z (strictly inside R1)
     s5_eur, m1_eur = _synthetic_s5_and_m1(base_ts, 360, symbol="EURUSD", active_id=1)
     cat = DatasetCatalog(tmp_path / "data" / "datasets" / "catalog.db")
     mgr = ResearchDatasetManager(tmp_path)
@@ -322,15 +323,20 @@ def test_desktop_laboratory_high_res_callbacks(tmp_path: Path) -> None:
         panel = ModelLaboratoryPanel(dash, nb)
         assert hasattr(panel, "btn_prepare_s5_dataset")
         assert hasattr(panel, "btn_high_res_abc")
+        assert hasattr(panel, "btn_open_s5_folder")
+        assert hasattr(panel, "hr_status_label")
 
         with patch("iqoption_research.desktop.laboratory_panel.messagebox.showinfo") as info_box:
             panel._prepare_s5_research_dataset()
             info_box.assert_called_once()
-            assert (
-                "INSUFFICIENT" in info_box.call_args[0][1]
-                or "EXPLORATORY" in info_box.call_args[0][1]
-                or "PIPELINE" in info_box.call_args[0][1]
-            )
+            report_txt = info_box.call_args[0][1]
+            assert "Prepared Dataset ID:" in report_txt
+            assert "Storage Location:" in report_txt
+            assert "Aligned Eligible M1 Decisions:" in report_txt
+            assert "Can Launch Exploratory Comparison: YES" in report_txt
+            detail_txt = panel.dataset_detail_text.get("1.0", "end")
+            assert "Prepared Dataset ID:" in detail_txt
+            assert "READY" in panel.hr_status_label.cget("text")
 
         with (
             patch(

@@ -22,6 +22,7 @@ from iqoption_research.ml.multi_asset_comparison import (
 from iqoption_research.ml.prediction_evidence import save_trial_predictions_parquet
 from iqoption_research.ml.research_engine import (
     DEFAULT_HYPOTHETICAL_PAYOUT,
+    DecisionCriteria,
     paired_baseline_comparison,
 )
 from iqoption_research.ml.targets import TargetSpec, TargetType, generate_targets
@@ -352,6 +353,24 @@ def run_controlled_high_res_comparison(
     rows_out: list[HighResComparisonRow] = []
     any_candidate = False
     stat_ready = bool(bundle.manifest.sufficiency.get("statistical_evaluation_ready", False))
+    criteria = DecisionCriteria()
+    break_even_acc = 1.0 / (1.0 + payout_rate)
+
+    def _passes_gates(arm: ArmEvaluationMetrics, holm_p: float | None) -> bool:
+        if not stat_ready:
+            return False
+        baseline_imp_pct = (arm.decisive_win_rate - arm.matched_baseline_accuracy) * 100.0
+        return (
+            arm.accepted_signals >= criteria.min_accepted_signals
+            and arm.decisive_win_rate >= criteria.min_accuracy
+            and arm.decisive_win_rate > break_even_acc
+            and arm.expected_value_at_payout >= criteria.min_ev_per_signal
+            and baseline_imp_pct >= criteria.min_baseline_improvement_pct
+            and arm.calibration_ece <= criteria.max_ece
+            and arm.fold_stability_ratio >= criteria.min_fold_stability
+            and holm_p is not None
+            and holm_p <= 0.05
+        )
 
     for i, entry in enumerate(raw_entries):
         m_a = entry["m_a"]
@@ -359,22 +378,8 @@ def run_controlled_high_res_comparison(
         m_c = entry["m_c"]
         holm_ba = adj_p[2 * i]
         holm_ca = adj_p[2 * i + 1]
-        if stat_ready:
-            if (
-                m_b.expected_value_at_payout > 0.0
-                and m_b.fold_stability_ratio >= 0.66
-                and holm_ba is not None
-                and holm_ba <= 0.05
-            ):
-                any_candidate = True
-            if (
-                m_c is not None
-                and m_c.expected_value_at_payout > 0.0
-                and m_c.fold_stability_ratio >= 0.66
-                and holm_ca is not None
-                and holm_ca <= 0.05
-            ):
-                any_candidate = True
+        if _passes_gates(m_b, holm_ba) or (m_c is not None and _passes_gates(m_c, holm_ca)):
+            any_candidate = True
 
         rows_out.append(
             HighResComparisonRow(

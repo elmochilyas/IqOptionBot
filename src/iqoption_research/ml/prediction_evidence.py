@@ -116,6 +116,58 @@ def load_trial_predictions_parquet(
     return df, manifest
 
 
+def save_regression_predictions_parquet(
+    suite_dir: Path,
+    *,
+    trial_id: str,
+    suite_id: str,
+    snapshot_id: str,
+    snapshot_sha256: str = "",
+    model_family: str,
+    model_config: dict[str, Any],
+    objective: str,
+    horizon_seconds: int,
+    rows: list[dict[str, Any]],
+    fold_boundaries: list[dict[str, Any]],
+    reservation_classification: dict[str, Any],
+) -> tuple[Path, Path]:
+    """Persist out-of-sample regression predictions to Parquet with a SHA-256 companion manifest."""
+    pred_dir = suite_dir / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    parquet_path = pred_dir / f"{trial_id}.parquet"
+    manifest_path = pred_dir / f"{trial_id}.manifest.json"
+
+    df = pd.DataFrame(rows)
+    df.to_parquet(parquet_path, index=False)
+    parquet_sha = hashlib.sha256(parquet_path.read_bytes()).hexdigest()
+
+    manifest = {
+        "schema_version": 3,
+        "suite_id": suite_id,
+        "trial_id": trial_id,
+        "dataset_id": snapshot_id,
+        "snapshot_sha256": snapshot_sha256,
+        "model_family": model_family,
+        "model_config": model_config,
+        "objective": objective,
+        "horizon_seconds": int(horizon_seconds),
+        "created_at_utc": datetime.now(UTC).isoformat(),
+        "row_count": len(df),
+        "parquet_file": parquet_path.name,
+        "parquet_sha256": parquet_sha,
+        "fold_boundaries": fold_boundaries,
+        "reservation_classification": reservation_classification,
+        "execution_authority": "NONE",
+        "disposition": "NO_DEMONSTRATED_EDGE",
+        "disclaimer": (
+            "OFFLINE OUT-OF-SAMPLE REGRESSION PREDICTION EVIDENCE. "
+            "NON-DIRECTIONAL DISPERSION ONLY. ZERO EXECUTION AUTHORITY."
+        ),
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return parquet_path, manifest_path
+
+
 @dataclass(frozen=True, slots=True)
 class SelectiveDiagnosticsReport:
     """Structured exploratory diagnostics over persisted out-of-sample predictions."""

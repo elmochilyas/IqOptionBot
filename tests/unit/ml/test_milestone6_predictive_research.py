@@ -218,7 +218,21 @@ def test_matrix_directional_volatility_magnitude_and_event_objectives(tmp_path: 
         MatrixExperimentConfig(objective=ResearchObjective.VOLATILITY, horizon_seconds=300),
     )
     assert "NOT directional" in r_vol["stopping_rule"]["note"]
-    assert any(m["model_family"] == "causal_persistence" for m in r_vol["model_results"])
+    assert any(m["model_family"] == "trailing_vol_300s" for m in r_vol["model_results"])
+    assert any(m["model_family"] == "har_vol_300s" for m in r_vol["model_results"])
+    # Verify regression parquet + SHA-256 manifest persisted for every model/benchmark
+    from iqoption_research.ml.prediction_evidence import load_trial_predictions_parquet
+
+    pred_dir = Path(r_vol["report_path"]).parent / "predictions"
+    for m in r_vol["model_results"]:
+        pq = pred_dir / f"{r_vol['comparison_id']}_{m['model_family']}.parquet"
+        mf = pred_dir / f"{r_vol['comparison_id']}_{m['model_family']}.manifest.json"
+        df_p, man_p = load_trial_predictions_parquet(pq, mf)
+        assert len(df_p) == r_vol["evaluation_observations"]
+        assert man_p["execution_authority"] == "NONE"
+        assert {"decision_ts", "target_start_ts", "target_end_ts", "y_true", "y_pred"}.issubset(
+            df_p.columns
+        )
 
     # C. Magnitude signed 60s
     r_mag = run_predictive_research_matrix_item(
@@ -271,3 +285,59 @@ def test_desktop_milestone6_controls_wired(tmp_path: Path) -> None:
         executor.shutdown(wait=False)
         with contextlib.suppress(tk.TclError):
             nb.destroy()
+
+
+def test_milestone7_reservation_non_overlap_and_magnitude_abs_benchmarks(tmp_path: Path) -> None:
+    import numpy as np
+
+    from iqoption_research.desktop.laboratory_panel import _format_m6_matrix_summary
+    from iqoption_research.ml.predictive_research_matrix import (
+        _is_window_reservation_eligible,
+        _select_non_overlapping_indices,
+    )
+
+    # 1. Timestamp-based non-overlapping selection on irregular event timestamps
+    irr_ts = np.array([1000, 1060, 1120, 1300, 1360, 1700], dtype=np.int64)
+    sel = _select_non_overlapping_indices(irr_ts, 300)
+    assert list(sel) == [0, 3, 5]
+
+    # 2. Reservation boundary protection across entire [feature_start, target_end] window
+    unc_start = int(datetime(2026, 11, 30, 16, 48, tzinfo=UTC).timestamp())
+    r3_start = int(datetime(2026, 12, 15, 0, 0, tzinfo=UTC).timestamp())
+    assert _is_window_reservation_eligible(unc_start - 600, unc_start - 60) is True
+    assert _is_window_reservation_eligible(unc_start - 300, unc_start + 30) is False
+    assert _is_window_reservation_eligible(r3_start - 300, r3_start + 30) is False
+
+    # 3. MAGNITUDE_ABS 300s target-compatible benchmarks + matched timestamps + dashboard summary
+    base_ts = 1796004000  # 2026-11-30T02:00:00Z (R1)
+    s5, m1 = _synthetic_s5_and_m1(base_ts, 360)
+    cat = DatasetCatalog(tmp_path / "data" / "datasets" / "catalog.db")
+    mgr = ResearchDatasetManager(tmp_path)
+    m1_id = _register_snapshot(tmp_path, cat, mgr, m1)
+    s5_id = _register_snapshot(tmp_path, cat, mgr, s5)
+    bundle = prepare_s5_research_dataset(
+        tmp_path, target_symbol="EURUSD", m1_snapshot_id=m1_id, s5_snapshot_ids=[s5_id]
+    )
+
+    r_abs = run_predictive_research_matrix_item(
+        tmp_path,
+        bundle,
+        MatrixExperimentConfig(objective=ResearchObjective.MAGNITUDE_ABS, horizon_seconds=300),
+    )
+    names = {m["model_family"] for m in r_abs["model_results"]}
+    assert {
+        "historical_mean",
+        "trailing_abs_ret_300s",
+        "rolling_mean_abs_ret_300s",
+        "ewma_abs_ret_300s",
+        "vol_implied_abs_ret_300s",
+        "ridge",
+        "random_forest_regressor",
+        "hist_gradient_boosting_regressor",
+    }.issubset(names)
+    assert all(
+        m["total_observations"] == r_abs["evaluation_observations"] for m in r_abs["model_results"]
+    )
+    summary = _format_m6_matrix_summary(r_abs)
+    assert "Strongest Causal Benchmark:" in summary
+    assert "Evidence Dir:" in summary

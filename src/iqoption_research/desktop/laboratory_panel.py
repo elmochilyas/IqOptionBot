@@ -64,6 +64,55 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _format_m6_matrix_summary(result: dict[str, Any]) -> str:
+    """Format a concise, informative comparison summary for Milestone 6/7 Matrix runs."""
+    cfg = result.get("config", {})
+    suff = result.get("sufficiency", {})
+    lines = [
+        f"Comparison ID: {result.get('comparison_id')}",
+        f"Dataset: {result.get('dataset_id')} ({result.get('target_symbol')})",
+        f"Objective: {cfg.get('objective')} | Horizon: {cfg.get('horizon_seconds')}s",
+        f"Eval Obs: {result.get('evaluation_observations')} | Non-Overlapping: {result.get('non_overlapping_observations', 'N/A')}",
+        f"Outcome Tier: {result.get('outcome_tier')} | Stopping: {result.get('stopping_rule', {}).get('stopping_action')}",
+    ]
+    strongest = result.get("strongest_causal_benchmark")
+    if strongest:
+        lines.append(
+            f"Strongest Causal Benchmark: {strongest} | Best Learned: {result.get('best_learned_model')}"
+        )
+    models = result.get("model_results", [])
+    if models and "rmse" in models[0]:
+        lines.append("Model/Benchmark Comparison (RMSE | MAE | R2 | Non-Ov R2 | Fold R2):")
+        for m in models:
+            f_r2 = ", ".join(f"{pf['r2']:.3f}" for pf in m.get("per_fold", []))
+            imp = ""
+            if strongest and strongest in m.get("improvement_vs_benchmarks", {}):
+                red = m["improvement_vs_benchmarks"][strongest]["non_ov_rmse_reduction_pct"]
+                imp = f" | dRMSE_vs_{strongest}={red:+.2f}%"
+            lines.append(
+                f"  - {m['model_family']}: RMSE={m['rmse']:.4e}, MAE={m['mae']:.4e}, "
+                f"R2={m['r2']:.4f}, NonOvR2={m.get('non_overlapping_r2', 0.0):.4f}{imp}"
+                + (f" | folds=[{f_r2}]" if f_r2 else "")
+            )
+    elif models and "roc_auc" in models[0]:
+        lines.append("Classification Comparison (AUC | Non-Ov AUC | Acc/Tot | EV@0.85):")
+        for m in models:
+            degen = " [DEGENERATE]" if m.get("calibration_degenerate") else ""
+            lines.append(
+                f"  - {m['model_family']}: AUC={m['roc_auc']:.4f}, "
+                f"NonOvAUC={m.get('non_overlapping_roc_auc', 0.5):.4f}, "
+                f"Acc={m['accepted_signals']}/{m['total_observations']}, "
+                f"EV={m['expected_value_at_payout']:+.4f}{degen}"
+            )
+    for w in suff.get("warnings", []):
+        lines.append(f"Warning: {w}")
+    report_path = str(result.get("report_path", ""))
+    lines.append(f"Report: {report_path}")
+    if report_path:
+        lines.append(f"Evidence Dir: {Path(report_path).parent / 'predictions'}")
+    return "\n".join(lines)
+
+
 class ModelLaboratoryPanel:
     """Offline Model Laboratory tab inside Research Workstation V2."""
 
@@ -1039,17 +1088,9 @@ class ModelLaboratoryPanel:
                 self.train_status_label.configure(
                     text=f"Matrix Complete: {result['comparison_id']} | {result['outcome_tier']}"
                 )
-                lines = [
-                    "\n>>> Milestone 6 Matrix Objective Complete!",
-                    f"Comparison ID: {result['comparison_id']}",
-                    f"Dataset: {result['dataset_id']} ({result['target_symbol']})",
-                    f"Objective: {result['config']['objective']} | Horizon: {result['config']['horizon_seconds']}s",
-                    f"Outcome Tier: {result['outcome_tier']}",
-                    f"Stopping Rule: {result['stopping_rule']['stopping_action']}",
-                    f"Saved Report: {result['report_path']}",
-                ]
-                self._append_log(self.train_log_text, "\n".join(lines) + "\n")
-                messagebox.showinfo("Milestone 6 Matrix Complete", "\n".join(lines[1:]))
+                summary_txt = _format_m6_matrix_summary(result)
+                self._append_log(self.train_log_text, "\n>>> Milestone 6/7 Matrix Complete!\n" + summary_txt + "\n")
+                messagebox.showinfo("Milestone 6/7 Matrix Complete", summary_txt)
 
         except Exception as exc:  # noqa: BLE001
             self.btn_prepare_snapshot.state(["!disabled"])

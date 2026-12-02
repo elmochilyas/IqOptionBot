@@ -494,3 +494,118 @@ def test_desktop_collection_center_5s_preset_and_duration_controls(tmp_path: Pat
         executor.shutdown(wait=False)
         with contextlib.suppress(tk.TclError):
             nb.destroy()
+
+
+def test_resolution_specific_coverage_and_already_covered_backfill(tmp_path: Path) -> None:
+    from iqoption_research.market_data.catalog import DatasetCatalog
+    from iqoption_research.market_data.collection_engine import HistoricalCollectionCoordinator
+    from iqoption_research.market_data.multi_asset_backfill import MultiAssetBackfillCoordinator
+
+    base_ts = 1796169600  # 2026-12-02T00:00:00Z
+    # 1) Register EURUSD S5 snapshot for 10 minutes (120 S5 candles)
+    s5_eur = [
+        Candle(
+            active_id=1,
+            symbol="EURUSD",
+            size=CandleSize.SEC_5,
+            from_ts=base_ts + k * 5,
+            to_ts=base_ts + (k + 1) * 5,
+            at_ts=(base_ts + (k + 1) * 5) * 1_000_000_000,
+            open=1.085,
+            high=1.0852,
+            low=1.0848,
+            close=1.0851,
+            volume=5.0,
+            bid=1.0851,
+            ask=1.0851,
+        )
+        for k in range(120)
+    ]
+    cat = DatasetCatalog(tmp_path / "data" / "datasets" / "catalog.db")
+    mgr = ResearchDatasetManager(tmp_path)
+    res_s5 = write_candles_parquet(
+        s5_eur, tmp_path / "data" / "datasets", catalog=cat, source="iqoption_broker_collection"
+    )
+    disc = {s.source_id: s for s in mgr.discover_sources() if s.is_eligible}
+    s5_snap = mgr.prepare_dataset([disc[res_s5.dataset_id]])
+
+    coord = HistoricalCollectionCoordinator(tmp_path)
+
+    # S5 coverage NEVER satisfies M1 request
+    m1_missing = coord.inspect_coverage("EURUSD", base_ts, base_ts + 600, timeframe_seconds=60)
+    assert len(m1_missing) == 1
+    assert m1_missing[0].expected_candles_count == 10
+
+    # EURUSD S5 coverage does NOT satisfy EURUSD_OP S5 request
+    op_s5_missing = coord.inspect_coverage("EURUSD_OP", base_ts, base_ts + 600, timeframe_seconds=5)
+    assert len(op_s5_missing) == 1
+    assert op_s5_missing[0].expected_candles_count == 120
+
+    # Partial S5 coverage (request 15 minutes where first 10 minutes are covered) -> 5m missing
+    partial_s5 = coord.inspect_coverage("EURUSD", base_ts, base_ts + 900, timeframe_seconds=5)
+    assert len(partial_s5) == 1
+    assert partial_s5[0].from_ts == base_ts + 600
+    assert partial_s5[0].expected_candles_count == 60
+
+    # Full S5 coverage returns ALREADY_COVERED with verified=True and snapshot_id (no empty job failure)
+    ma = MultiAssetBackfillCoordinator(coord)
+    fake_client = _FakeClient()
+    batch = asyncio.run(
+        ma.run_backfill(
+            symbols=["EURUSD"],
+            start_utc="2026-12-02T00:00:00+00:00",
+            end_utc="2026-12-02T00:10:00+00:00",
+            client=fake_client,
+            timeframe_seconds=5,
+            operator_authorized=True,
+        )
+    )
+    assert batch.completed_count == 1
+    assert batch.failed_count == 0
+    assert batch.asset_reports[0].status == "ALREADY_COVERED"
+    assert batch.asset_reports[0].verified is True
+    assert batch.asset_reports[0].snapshot_id == s5_snap.manifest.snapshot_id
+
+    # M1 request over the same 10-minute S5 window still plans 10 M1 bars & requires receipts
+    job_id, missing_m1, _ = coord.plan_collection(
+        symbol="EURUSD",
+        start_utc="2026-12-02T00:00:00+00:00",
+        end_utc="2026-12-02T00:10:00+00:00",
+        timeframe_seconds=60,
+    )
+    assert len(missing_m1) == 1
+    assert missing_m1[0].expected_candles_count == 10
+    rep = coord.verify_job_integrity(job_id)
+    assert rep["verified"] is False
+    assert any("Zero receipts" in e for e in rep["errors"])
+
+    # M1 coverage does NOT satisfy S5 request
+    m1_eur = [
+        Candle(
+            active_id=1,
+            symbol="EURUSD",
+            size=CandleSize.MIN_1,
+            from_ts=base_ts + m * 60,
+            to_ts=base_ts + (m + 1) * 60,
+            at_ts=(base_ts + (m + 1) * 60) * 1_000_000_000,
+            open=1.085,
+            high=1.0852,
+            low=1.0848,
+            close=1.0851,
+            volume=10.0,
+            bid=1.0851,
+            ask=1.0851,
+        )
+        for m in range(10)
+    ]
+    res_m1 = write_candles_parquet(
+        m1_eur, tmp_path / "data" / "datasets", catalog=cat, source="iqoption_broker_collection"
+    )
+    disc2 = {s.source_id: s for s in mgr.discover_sources() if s.is_eligible}
+    mgr.prepare_dataset([disc2[res_m1.dataset_id]])
+    assert coord.inspect_coverage("EURUSD", base_ts, base_ts + 600, timeframe_seconds=60) == []
+    op_m1_missing = coord.inspect_coverage(
+        "EURUSD_OP", base_ts, base_ts + 600, timeframe_seconds=60
+    )
+    assert len(op_m1_missing) == 1
+    assert op_m1_missing[0].expected_candles_count == 10

@@ -72,7 +72,9 @@ class MultiAssetBackfillResult:
 
     @property
     def completed_count(self) -> int:
-        return sum(1 for r in self.asset_reports if r.status == "COMPLETED_VERIFIED")
+        return sum(
+            1 for r in self.asset_reports if r.status in {"COMPLETED_VERIFIED", "ALREADY_COVERED"}
+        )
 
     @property
     def failed_count(self) -> int:
@@ -178,7 +180,7 @@ class MultiAssetBackfillCoordinator:
             is_verified = False
             inst = InstrumentRegistry.get(sym)
             try:
-                job_id, _, _ = self.coordinator.plan_collection(
+                job_id, missing, _ = self.coordinator.plan_collection(
                     symbol=sym,
                     start_utc=start_utc,
                     end_utc=end_utc,
@@ -187,6 +189,40 @@ class MultiAssetBackfillCoordinator:
                     account_label=account_label,
                     is_synthetic=is_synthetic,
                 )
+
+                if not missing:
+                    from iqoption_research.market_data.sessions import parse_explicit_utc_datetime
+                    from iqoption_research.research.dataset_manager import ResearchDatasetManager
+
+                    req_s = int(parse_explicit_utc_datetime(start_utc).timestamp())
+                    req_e = int(parse_explicit_utc_datetime(end_utc).timestamp())
+                    dm = ResearchDatasetManager(self.coordinator.repo_root)
+                    covering = [
+                        s.manifest.snapshot_id
+                        for s in dm.list_snapshots()
+                        if s.manifest.symbol == sym
+                        and s.manifest.candle_size_seconds == timeframe_seconds
+                        and s.manifest.to_ts > req_s
+                        and s.manifest.from_ts < req_e
+                        and dm.snapshot_is_genuine(s)
+                    ]
+                    reports.append(
+                        AssetBackfillReport(
+                            symbol=sym,
+                            status="ALREADY_COVERED",
+                            job_id=job_id,
+                            product_classification=inst.product_classification,
+                            retained_candles=0,
+                            gap_count=0,
+                            verified=True,
+                            snapshot_id=covering[-1] if covering else None,
+                            identity_limitation=(
+                                "Requested range already 100% covered by verified snapshots: "
+                                + (", ".join(covering) if covering else "verified local coverage")
+                            ),
+                        )
+                    )
+                    continue
 
                 stage = "COLLECTION"
 
@@ -226,7 +262,9 @@ class MultiAssetBackfillCoordinator:
                 status = "COMPLETED_VERIFIED" if is_verified else "FAILED"
                 err_detail = "; ".join(integrity.get("errors", []))
                 if coll_failure and coll_failure not in err_detail:
-                    err_detail = f"{coll_failure}; {err_detail}" if err_detail else str(coll_failure)
+                    err_detail = (
+                        f"{coll_failure}; {err_detail}" if err_detail else str(coll_failure)
+                    )
                 reports.append(
                     AssetBackfillReport(
                         symbol=sym,

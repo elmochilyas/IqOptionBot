@@ -2656,6 +2656,7 @@ class HistoricalCollectionCoordinator:
         """Analyze local catalog and snapshot coverage to isolate missing intervals."""
         dataset_mgr = ResearchDatasetManager(self.repo_root)
         snapshots = dataset_mgr.list_snapshots()
+        expected_active_id = int(InstrumentRegistry.get(symbol).active_id)
 
         existing_timestamps: set[int] = set()
         for snap in snapshots:
@@ -2673,10 +2674,13 @@ class HistoricalCollectionCoordinator:
                 try:
                     import pyarrow.parquet as pq
 
-                    table = pq.read_table(snap.parquet_path, columns=["from_ts"])
-                    for ts in table.column("from_ts").to_pylist():
-                        if start_ts <= ts < end_ts:
-                            existing_timestamps.add(ts)
+                    snap.verify_integrity()
+                    table = pq.read_table(snap.parquet_path, columns=["from_ts", "active_id"])
+                    f_list = table.column("from_ts").to_pylist()
+                    a_list = table.column("active_id").to_pylist()
+                    for ts, aid in zip(f_list, a_list, strict=True):
+                        if int(aid) == expected_active_id and start_ts <= ts < end_ts:
+                            existing_timestamps.add(int(ts))
                 except Exception as exc:  # noqa: BLE001
                     logger.debug(
                         "Could not inspect snapshot %s: %s", snap.manifest.snapshot_id, exc

@@ -1512,10 +1512,13 @@ class CollectionCenterPanel:
             )
             return
 
+        tf_label = "M1 (60s)" if tf_sec == 60 else ("S5 (5s)" if tf_sec == 5 else f"{tf_sec}s")
         if not messagebox.askyesno(
             "Confirm Multi-Asset Backfill",
-            f"Run sequential read-only backfill for {', '.join(verified)} "
-            f"({start_iso} to {end_iso}, {tf_sec}s) using one shared session?",
+            f"Run sequential read-only backfill for {', '.join(verified)}?\n"
+            f"Timeframe: {tf_label}\n"
+            f"Range: {start_iso} to {end_iso}\n"
+            f"Uses one shared read-only session.",
         ):
             return
 

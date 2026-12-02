@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +21,11 @@ from typing import Any, Final
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from iqoption_research.connectors.iqoption.exceptions import (
+    LoginError,
+    TradingNotAllowedError,
+    TwoFactorRequiredError,
+)
 from iqoption_research.connectors.iqoption.protocol import (
     HIGH_RES_DIAGNOSTIC_ACTIVE_IDS,
     HIGH_RES_DIAGNOSTIC_MAX_COUNT,
@@ -31,6 +36,7 @@ from iqoption_research.connectors.iqoption.protocol import (
     build_get_candles_frame,
     parse_candle_generated,
 )
+from iqoption_research.connectors.iqoption.ws_client import compute_backoff
 
 DEFAULT_HIGH_RES_EVIDENCE_DIR: Final[Path] = Path("data/discovery_evidence/high_resolution")
 DEFAULT_LIVE_OBSERVATIONS_DIR: Final[Path] = Path("data/live_observations")
@@ -396,6 +402,64 @@ def _write_live_checkpoint(checkpoint_path: Path, payload: dict[str, Any]) -> No
     tmp_path.replace(checkpoint_path)
 
 
+DEFAULT_LIVE_CHUNK_SIZE: Final[int] = 500
+DEFAULT_LIVE_FLUSH_INTERVAL_SECONDS: Final[float] = 60.0
+DEFAULT_LIVE_MAX_SESSION_RECONNECTS: Final[int] = 8
+DEFAULT_LIVE_RECONNECT_BASE_DELAY: Final[float] = 2.0
+DEFAULT_LIVE_RECONNECT_MAX_DELAY: Final[float] = 60.0
+
+
+def _is_non_recoverable_auth_or_policy_error(exc: Exception) -> bool:
+    if isinstance(
+        exc, (LoginError, TwoFactorRequiredError, TradingNotAllowedError, PermissionError)
+    ):
+        return True
+    name = type(exc).__name__.lower()
+    return "auth" in name or "login" in name or "tradingnotallowed" in name or "policy" in name
+
+
+def verify_live_observation_session(session_dir: Path) -> dict[str, Any]:
+    """Verify integrity, readability, and sequence continuity of a persisted live session."""
+    ckpt_path = session_dir / "checkpoint.json"
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Checkpoint missing: {ckpt_path}")
+    ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    chunk_files = list(ckpt.get("chunk_files") or [])
+    total_rows = 0
+    expected_seq = 1
+    sequence_gaps = 0
+    prev_mono_ns: int | None = None
+    mono_backwards = 0
+    for name in chunk_files:
+        p = session_dir / name
+        tbl = pq.read_table(p)
+        rows = tbl.to_pylist()
+        total_rows += len(rows)
+        for row in rows:
+            seq = int(row["sequence_index"])
+            if seq != expected_seq:
+                sequence_gaps += 1
+            expected_seq = seq + 1
+            mono_ns = int(row["local_arrival_mono_ns"])
+            if prev_mono_ns is not None and mono_ns < prev_mono_ns:
+                mono_backwards += 1
+            prev_mono_ns = mono_ns
+    expected_total = int(ckpt.get("total_updates") or 0)
+    return {
+        "session_id": ckpt.get("session_id"),
+        "status": ckpt.get("status"),
+        "chunk_count": len(chunk_files),
+        "expected_rows": expected_total,
+        "persisted_rows": total_rows,
+        "row_count_matches": total_rows == expected_total,
+        "sequence_gaps": sequence_gaps,
+        "mono_backwards": mono_backwards,
+        "integrity_ok": (
+            total_rows == expected_total and sequence_gaps == 0 and mono_backwards == 0
+        ),
+    }
+
+
 async def observe_live_candle_updates(
     client: Any,
     *,
@@ -404,14 +468,27 @@ async def observe_live_candle_updates(
     duration_seconds: int = DEFAULT_LIVE_OBSERVATION_SECONDS,
     root: Path | None = None,
     session_id: str | None = None,
-    chunk_size: int = 250,
-    flush_interval_seconds: float = 5.0,
+    chunk_size: int = DEFAULT_LIVE_CHUNK_SIZE,
+    flush_interval_seconds: float = DEFAULT_LIVE_FLUSH_INTERVAL_SECONDS,
+    reconnect_factory: (
+        Callable[[], Awaitable[tuple[Any, Callable[[], Awaitable[None]] | None]]] | None
+    ) = None,
+    max_session_reconnects: int = DEFAULT_LIVE_MAX_SESSION_RECONNECTS,
+    reconnect_base_delay: float = DEFAULT_LIVE_RECONNECT_BASE_DELAY,
+    reconnect_max_delay: float = DEFAULT_LIVE_RECONNECT_MAX_DELAY,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    status_cb: Callable[[dict[str, Any]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """Passively observe candle-generated updates for a bounded duration without placing orders."""
-    client.assert_read_only()
-    ws = getattr(client, "_ws", None)
+    """Passively observe candle-generated updates with bounded reconnect and chunked Parquet persistence.
+
+    Maximum potential unflushed data window during normal operation is bounded by
+    `flush_interval_seconds` (default 60.0s) or `chunk_size` (default 500 records),
+    whichever occurs first; disconnects, errors, cancellations, and completion flush immediately.
+    """
+    active_client = client
+    active_client.assert_read_only()
+    ws = getattr(active_client, "_ws", None)
     if ws is None or not ws.is_authenticated:
         raise ConnectionError("Client must be connected and authenticated before live observation.")
     if (
@@ -421,6 +498,8 @@ async def observe_live_candle_updates(
         raise ValueError(f"Unsupported live observation target: active_id={active_id}, size={size}")
 
     bounded_dur = max(1, min(int(duration_seconds), MAX_LIVE_OBSERVATION_SECONDS))
+    bounded_chunk_size = max(1, int(chunk_size))
+    bounded_flush_interval = max(1.0, float(flush_interval_seconds))
     symbol = "EURUSD" if active_id == 1 else "EURUSD_OP"
     resolved_session_id = (
         session_id or f"live_{symbol.lower()}_{size}s_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
@@ -441,23 +520,64 @@ async def observe_live_candle_updates(
     chunk_files: list[str] = []
     updates_per_minute: dict[str, int] = {}
     prev_close_by_from: dict[int, float] = {}
+    recent_keys: set[tuple[int, int, float, float | None, float | None]] = set()
+    recent_key_order: list[tuple[int, int, float, float | None, float | None]] = []
+    outage_events: list[dict[str, Any]] = []
+    reconnect_attempt_records: list[dict[str, Any]] = []
+    owned_cleanups: list[Callable[[], Awaitable[None]]] = []
+
     started_at_utc = datetime.now(UTC).isoformat()
     start_mono = time.monotonic()
     last_flush_mono = start_mono
     deadline = start_mono + bounded_dur
     status = "OBSERVATION_COMPLETE"
     error_msg: str | None = None
+    last_received_utc: str | None = None
+    conn_state = str(
+        getattr(ws, "connection_state", "AUTHENTICATED" if ws.is_authenticated else "UNKNOWN")
+    )
 
     total_updates = 0
+    persisted_updates = 0
     partial_updates_count = 0
     completed_updates_count = 0
     price_change_updates_count = 0
     genuine_bid_ask_updates_count = 0
     has_original_bid_count = 0
     has_original_ask_count = 0
+    duplicate_updates_suppressed = 0
+    stream_identity_mismatches = 0
+    session_reconnect_attempts = 0
+    session_reconnect_successes = 0
+
+    def _emit_status(cur_status: str) -> None:
+        now_m = time.monotonic()
+        elapsed_s = min(int(now_m - start_mono), bounded_dur)
+        rem_s = max(0, bounded_dur - elapsed_s)
+        pct = round(min(100.0, (elapsed_s / bounded_dur) * 100.0), 1)
+        if progress_cb is not None:
+            progress_cb(
+                elapsed_s,
+                bounded_dur,
+                f"Observing {symbol} ({active_id}) {size}s: {total_updates} updates",
+            )
+        if status_cb is not None:
+            status_cb({
+                "status": cur_status,
+                "elapsed_seconds": elapsed_s,
+                "remaining_seconds": rem_s,
+                "duration_seconds": bounded_dur,
+                "progress_pct": pct,
+                "total_updates": total_updates,
+                "persisted_updates": persisted_updates,
+                "connection_state": conn_state,
+                "reconnect_attempts": session_reconnect_attempts,
+                "reconnect_successes": session_reconnect_successes,
+                "last_received_utc": last_received_utc,
+            })
 
     def _flush_pending(current_status: str) -> None:
-        nonlocal last_flush_mono
+        nonlocal last_flush_mono, persisted_updates
         if session_dir is None or checkpoint_path is None:
             pending_chunk.clear()
             return
@@ -465,10 +585,13 @@ async def observe_live_candle_updates(
             chunk_name = f"part_{len(chunk_files):04d}.parquet"
             _write_live_chunk(session_dir / chunk_name, pending_chunk)
             chunk_files.append(chunk_name)
+            persisted_updates += len(pending_chunk)
             pending_chunk.clear()
         last_flush_mono = time.monotonic()
         telemetry_snap = (
-            client.stream_candle_telemetry() if hasattr(client, "stream_candle_telemetry") else {}
+            active_client.stream_candle_telemetry()
+            if hasattr(active_client, "stream_candle_telemetry")
+            else {}
         )
         _write_live_checkpoint(
             checkpoint_path,
@@ -478,34 +601,176 @@ async def observe_live_candle_updates(
                 "active_id": active_id,
                 "timeframe_seconds": size,
                 "duration_seconds": bounded_dur,
+                "chunk_size_limit": bounded_chunk_size,
+                "flush_interval_seconds": bounded_flush_interval,
+                "max_unflushed_window_seconds": bounded_flush_interval,
                 "status": current_status,
                 "started_at_utc": started_at_utc,
                 "updated_at_utc": datetime.now(UTC).isoformat(),
+                "last_received_utc": last_received_utc,
                 "total_updates": total_updates,
+                "persisted_updates": persisted_updates,
                 "partial_updates_count": partial_updates_count,
                 "completed_updates_count": completed_updates_count,
                 "price_change_updates_count": price_change_updates_count,
                 "genuine_bid_ask_updates_count": genuine_bid_ask_updates_count,
                 "has_original_bid_count": has_original_bid_count,
                 "has_original_ask_count": has_original_ask_count,
+                "duplicate_updates_suppressed": duplicate_updates_suppressed,
+                "stream_identity_mismatches": stream_identity_mismatches,
+                "session_reconnect_attempts": session_reconnect_attempts,
+                "session_reconnect_successes": session_reconnect_successes,
+                "outage_events": outage_events,
+                "reconnect_attempt_records": reconnect_attempt_records,
                 "chunk_files": list(chunk_files),
                 "telemetry": telemetry_snap,
                 "error": error_msg,
             },
         )
 
+    async def _sleep_with_cancel(delay_s: float) -> bool:
+        end_sleep = min(deadline, time.monotonic() + max(0.0, delay_s))
+        while time.monotonic() < end_sleep:
+            if cancel_check is not None and cancel_check():
+                return False
+            await asyncio.sleep(min(0.1, max(0.01, end_sleep - time.monotonic())))
+        return time.monotonic() < deadline
+
+    async def _attempt_session_recovery(disconnect_exc: Exception) -> bool:
+        nonlocal active_client, ws, queue, conn_state, status, error_msg
+        nonlocal session_reconnect_attempts, session_reconnect_successes
+
+        _flush_pending("RECONNECTING")
+        disconnected_at_utc = datetime.now(UTC).isoformat()
+        disconnected_mono = time.monotonic()
+        conn_state = "RECONNECTING"
+        _emit_status("RECONNECTING")
+
+        if _is_non_recoverable_auth_or_policy_error(disconnect_exc):
+            status = "OBSERVATION_FAILED"
+            error_msg = f"{type(disconnect_exc).__name__}: {disconnect_exc}"
+            outage_events.append({
+                "disconnected_at_utc": disconnected_at_utc,
+                "recovered_at_utc": None,
+                "outage_duration_seconds": 0.0,
+                "reason": error_msg,
+                "recovered": False,
+            })
+            return False
+
+        if reconnect_factory is None:
+            status = "OBSERVATION_FAILED"
+            error_msg = f"{type(disconnect_exc).__name__}: {disconnect_exc}"
+            outage_events.append({
+                "disconnected_at_utc": disconnected_at_utc,
+                "recovered_at_utc": None,
+                "outage_duration_seconds": 0.0,
+                "reason": error_msg,
+                "recovered": False,
+            })
+            return False
+
+        for retry_idx in range(1, max_session_reconnects + 1):
+            if cancel_check is not None and cancel_check():
+                status = "CANCELLED"
+                return False
+            if time.monotonic() >= deadline:
+                status = "OBSERVATION_COMPLETE"
+                return False
+
+            session_reconnect_attempts += 1
+            delay = compute_backoff(
+                retry_idx,
+                base_delay=reconnect_base_delay,
+                max_delay=reconnect_max_delay,
+                jitter=0.1,
+            )
+            _emit_status("RECONNECTING")
+            if not await _sleep_with_cancel(delay):
+                status = (
+                    "CANCELLED"
+                    if (cancel_check is not None and cancel_check())
+                    else "OBSERVATION_COMPLETE"
+                )
+                return False
+
+            try:
+                new_client, new_cleanup = await reconnect_factory()
+                if new_cleanup is not None:
+                    owned_cleanups.append(new_cleanup)
+                new_client.assert_read_only()
+                new_ws = getattr(new_client, "_ws", None)
+                if new_ws is None or not new_ws.is_authenticated:
+                    raise LoginError("Reconnected client is not authenticated.")
+                new_queue = new_ws.subscribe_candles(active_id, size)
+                await new_ws.send(MSG_SUBSCRIBE, sub_frame, high_res_diagnostic=True)
+
+                if ws is not None:
+                    with contextlib.suppress(Exception):
+                        ws.unsubscribe_candles(active_id, size)
+                active_client = new_client
+                ws = new_ws
+                queue = new_queue
+                conn_state = str(getattr(ws, "connection_state", "AUTHENTICATED"))
+                session_reconnect_successes += 1
+                recovered_utc = datetime.now(UTC).isoformat()
+                outage_s = round(time.monotonic() - disconnected_mono, 3)
+                outage_events.append({
+                    "disconnected_at_utc": disconnected_at_utc,
+                    "recovered_at_utc": recovered_utc,
+                    "outage_duration_seconds": outage_s,
+                    "reason": f"{type(disconnect_exc).__name__}: {disconnect_exc}",
+                    "recovered": True,
+                })
+                reconnect_attempt_records.append({
+                    "attempt": session_reconnect_attempts,
+                    "at_utc": recovered_utc,
+                    "outcome": "RECOVERED",
+                    "error": None,
+                })
+                _emit_status("IN_PROGRESS")
+                _flush_pending("IN_PROGRESS")
+                return True
+            except Exception as rec_exc:  # noqa: BLE001
+                rec_err = f"{type(rec_exc).__name__}: {rec_exc}"
+                reconnect_attempt_records.append({
+                    "attempt": session_reconnect_attempts,
+                    "at_utc": datetime.now(UTC).isoformat(),
+                    "outcome": "FAILED",
+                    "error": rec_err,
+                })
+                if _is_non_recoverable_auth_or_policy_error(rec_exc):
+                    status = "OBSERVATION_FAILED"
+                    error_msg = rec_err
+                    outage_events.append({
+                        "disconnected_at_utc": disconnected_at_utc,
+                        "recovered_at_utc": None,
+                        "outage_duration_seconds": round(time.monotonic() - disconnected_mono, 3),
+                        "reason": rec_err,
+                        "recovered": False,
+                    })
+                    return False
+
+        status = "OBSERVATION_FAILED"
+        error_msg = (
+            f"Session reconnection exhausted after {max_session_reconnects} attempts "
+            f"(trigger={type(disconnect_exc).__name__}: {disconnect_exc})"
+        )
+        outage_events.append({
+            "disconnected_at_utc": disconnected_at_utc,
+            "recovered_at_utc": None,
+            "outage_duration_seconds": round(time.monotonic() - disconnected_mono, 3),
+            "reason": error_msg,
+            "recovered": False,
+        })
+        return False
+
     try:
         while time.monotonic() < deadline:
             if cancel_check is not None and cancel_check():
                 status = "CANCELLED"
                 break
-            elapsed = int(time.monotonic() - start_mono)
-            if progress_cb is not None:
-                progress_cb(
-                    min(elapsed, bounded_dur),
-                    bounded_dur,
-                    f"Observing {symbol} ({active_id}) {size}s: {total_updates} updates",
-                )
+            _emit_status("IN_PROGRESS")
             remaining = max(0.05, min(1.0, deadline - time.monotonic()))
             try:
                 payload = await asyncio.wait_for(queue.get(), timeout=remaining)
@@ -513,16 +778,23 @@ async def observe_live_candle_updates(
                 if (
                     session_dir is not None
                     and pending_chunk
-                    and (time.monotonic() - last_flush_mono) >= flush_interval_seconds
+                    and (time.monotonic() - last_flush_mono) >= bounded_flush_interval
                 ):
                     _flush_pending("IN_PROGRESS")
                 continue
             if isinstance(payload, Exception):
-                status = "OBSERVATION_FAILED"
-                error_msg = f"{type(payload).__name__}: {payload}"
+                if await _attempt_session_recovery(payload):
+                    continue
                 break
             raw = parse_candle_generated({"name": "candle-generated", "msg": payload})
             if raw is None:
+                continue
+            raw_aid = raw.get("active_id")
+            raw_size = raw.get("size")
+            if (raw_aid is not None and int(raw_aid) != active_id) or (
+                raw_size is not None and int(raw_size) != size
+            ):
+                stream_identity_mismatches += 1
                 continue
             arrival_ns = time.monotonic_ns()
             arrival_utc = datetime.now(UTC).isoformat()
@@ -534,14 +806,24 @@ async def observe_live_candle_updates(
             except (KeyError, TypeError, ValueError):
                 continue
 
+            bid_val = _optional_float(raw.get("bid"))
+            ask_val = _optional_float(raw.get("ask"))
+            dedup_key = (f_ts, at_ns, close_val, bid_val, ask_val)
+            if dedup_key in recent_keys:
+                duplicate_updates_suppressed += 1
+                continue
+            recent_keys.add(dedup_key)
+            recent_key_order.append(dedup_key)
+            if len(recent_key_order) > 512:
+                old_key = recent_key_order.pop(0)
+                recent_keys.discard(old_key)
+
             server_ns = getattr(ws, "server_time_ns", None)
             is_comp = bool(t_ts * 1_000_000_000 <= server_ns) if server_ns is not None else False
             prev_c = prev_close_by_from.get(f_ts)
             p_changed = prev_c is not None and abs(close_val - prev_c) > 1e-12
             prev_close_by_from[f_ts] = close_val
 
-            bid_val = _optional_float(raw.get("bid"))
-            ask_val = _optional_float(raw.get("ask"))
             has_orig_bid = bid_val is not None
             has_orig_ask = ask_val is not None
             genuine_ba = _has_genuine_bid_ask(raw)
@@ -550,6 +832,7 @@ async def observe_live_candle_updates(
                     ws, "connection_state", "AUTHENTICATED" if ws.is_authenticated else "UNKNOWN"
                 )
             )
+            last_received_utc = arrival_utc
 
             total_updates += 1
             if is_comp:
@@ -595,22 +878,30 @@ async def observe_live_candle_updates(
             if len(sample_records) < 50:
                 sample_records.append(rec)
             pending_chunk.append(rec)
-            if len(pending_chunk) >= max(1, chunk_size) or (
+            if len(pending_chunk) >= bounded_chunk_size or (
                 session_dir is not None
-                and (time.monotonic() - last_flush_mono) >= flush_interval_seconds
+                and (time.monotonic() - last_flush_mono) >= bounded_flush_interval
             ):
                 _flush_pending("IN_PROGRESS")
     finally:
-        with contextlib.suppress(Exception):
-            await ws.send(MSG_UNSUBSCRIBE, sub_frame, high_res_diagnostic=True)
-        ws.unsubscribe_candles(active_id, size)
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.send(MSG_UNSUBSCRIBE, sub_frame, high_res_diagnostic=True)
+            with contextlib.suppress(Exception):
+                ws.unsubscribe_candles(active_id, size)
+        for cleanup_fn in owned_cleanups:
+            with contextlib.suppress(Exception):
+                await cleanup_fn()
         if status == "OBSERVATION_COMPLETE" and total_updates == 0:
             status = "EMPTY_OBSERVATION"
         with contextlib.suppress(Exception):
             _flush_pending(status)
+        _emit_status(status)
 
     telemetry = (
-        client.stream_candle_telemetry() if hasattr(client, "stream_candle_telemetry") else {}
+        active_client.stream_candle_telemetry()
+        if hasattr(active_client, "stream_candle_telemetry")
+        else {}
     )
     return {
         "observed_at_utc": datetime.now(UTC).isoformat(),
@@ -619,24 +910,36 @@ async def observe_live_candle_updates(
         "session_dir": str(session_dir) if session_dir is not None else None,
         "checkpoint_path": str(checkpoint_path) if checkpoint_path is not None else None,
         "chunk_files": list(chunk_files),
+        "chunk_size_limit": bounded_chunk_size,
+        "flush_interval_seconds": bounded_flush_interval,
+        "max_unflushed_window_seconds": bounded_flush_interval,
         "symbol": symbol,
         "active_id": active_id,
         "timeframe_seconds": size,
         "duration_seconds": bounded_dur,
         "total_updates": total_updates,
+        "persisted_updates": persisted_updates,
         "partial_updates_count": partial_updates_count,
         "completed_updates_count": completed_updates_count,
         "price_change_updates_count": price_change_updates_count,
         "genuine_bid_ask_updates_count": genuine_bid_ask_updates_count,
         "has_original_bid_count": has_original_bid_count,
         "has_original_ask_count": has_original_ask_count,
+        "duplicate_updates_suppressed": duplicate_updates_suppressed,
+        "stream_identity_mismatches": stream_identity_mismatches,
+        "session_reconnect_attempts": session_reconnect_attempts,
+        "session_reconnect_successes": session_reconnect_successes,
+        "outage_events": outage_events,
+        "reconnect_attempt_records": reconnect_attempt_records,
+        "last_received_utc": last_received_utc,
         "updates_per_minute": updates_per_minute,
         "telemetry": telemetry,
         "error": error_msg,
         "sample_updates": [r.to_dict() for r in sample_records],
         "note": (
             "Passive candle-generated observation only. Repeated intraminute updates are NOT "
-            "independent completed candles or a tick stream; fallback bid/ask are excluded."
+            "independent completed candles or a tick stream; fallback bid/ask are excluded; "
+            "missing outage intervals are never fabricated."
         ),
     }
 

@@ -32,6 +32,11 @@ from iqoption_research.ml.forward_evaluation import (
     freeze_reference_model,
     list_frozen_forward_models,
 )
+from iqoption_research.ml.frozen_dispersion_evaluation import (
+    DispersionReferenceSpec,
+    evaluate_dispersion_forward_incremental,
+    freeze_dispersion_reference,
+)
 from iqoption_research.ml.high_res_comparison import HighResComparisonReport
 from iqoption_research.ml.laboratory import (
     ExperimentConfig,
@@ -57,6 +62,7 @@ from iqoption_research.research.dataset_manager import (
     ResearchDatasetManager,
     ResearchDatasetSnapshot,
 )
+from iqoption_research.research.high_res_dataset import list_s5_research_datasets
 
 if TYPE_CHECKING:
     from iqoption_research.desktop.app import Dashboard
@@ -1977,6 +1983,24 @@ class ModelLaboratoryPanel:
         )
         self.btn_freeze_ref.pack(side="left")
 
+        disp_row = ttk.Frame(freeze_box)
+        disp_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(disp_row, text="Dispersion 300s:").pack(side="left", padx=(0, 4))
+        self.fwd_disp_obj_combo = ttk.Combobox(
+            disp_row, values=["VOLATILITY", "MAGNITUDE_ABS"], state="readonly", width=16
+        )
+        self.fwd_disp_obj_combo.set("VOLATILITY")
+        self.fwd_disp_obj_combo.pack(side="left", padx=(0, 8))
+        ttk.Label(disp_row, text="Dev S5 Dataset:").pack(side="left", padx=(0, 4))
+        self.fwd_disp_dev_combo = ttk.Combobox(disp_row, state="readonly", width=36)
+        self.fwd_disp_dev_combo.pack(side="left", padx=(0, 8))
+        self.btn_freeze_disp = ttk.Button(
+            disp_row,
+            text="Fit & Freeze Dispersion (300s)",
+            command=self._freeze_dispersion_action,
+        )
+        self.btn_freeze_disp.pack(side="left")
+
         eval_box = ttk.LabelFrame(
             self.forward_eval_frame,
             text="2. Incremental Forward Evaluation (Fresh R2 Data)",
@@ -2001,6 +2025,12 @@ class ModelLaboratoryPanel:
         )
         self.btn_export_forward.pack(side="left")
 
+        e2_row = ttk.Frame(eval_box)
+        e2_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(e2_row, text="Fresh S5 Dataset (Dispersion):").pack(side="left", padx=(0, 4))
+        self.fwd_disp_eval_combo = ttk.Combobox(e2_row, state="readonly", width=38)
+        self.fwd_disp_eval_combo.pack(side="left", padx=(0, 8))
+
         self.fwd_detail_text = tk.Text(
             self.forward_eval_frame,
             wrap="word",
@@ -2018,6 +2048,16 @@ class ModelLaboratoryPanel:
         self._refresh_forward_models()
 
     def _refresh_forward_models(self, select_id: str | None = None) -> None:
+        s5_ids = [m.dataset_id for m in list_s5_research_datasets(self.root)]
+        if hasattr(self, "fwd_disp_dev_combo"):
+            self.fwd_disp_dev_combo.configure(values=s5_ids)
+            if s5_ids and self.fwd_disp_dev_combo.get() not in s5_ids:
+                self.fwd_disp_dev_combo.set(s5_ids[-1])
+        if hasattr(self, "fwd_disp_eval_combo"):
+            self.fwd_disp_eval_combo.configure(values=s5_ids)
+            if s5_ids and self.fwd_disp_eval_combo.get() not in s5_ids:
+                self.fwd_disp_eval_combo.set(s5_ids[-1])
+
         models = list_frozen_forward_models(self.root)
         self._fwd_models_by_id = {str(m["frozen_model_id"]): m for m in models}
         ids = list(self._fwd_models_by_id.keys())
@@ -2032,7 +2072,7 @@ class ModelLaboratoryPanel:
                 self.fwd_detail_text,
                 "No frozen forward-evaluation reference model yet.\n\n"
                 "Note: Walk-forward cross-validation models are multi-fold and are NOT a single frozen model.\n"
-                "Use 'Fit & Freeze Reference Model' above to freeze one R1 model before evaluating R2.",
+                "Use 'Fit & Freeze Reference Model' or 'Fit & Freeze Dispersion (300s)' above.",
             )
 
     def _on_fwd_model_selected(self, _event: object = None) -> None:
@@ -2040,6 +2080,51 @@ class ModelLaboratoryPanel:
         m = self._fwd_models_by_id.get(fid)
         if not m:
             return
+        if m.get("bundle_type") == "DISPERSION_REGRESSION":
+            cutoff = datetime.fromtimestamp(int(m["eval_cutoff_ts"]), UTC).strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
+            lines = [
+                f"FROZEN DISPERSION REFERENCE: {fid}",
+                f"Objective: {m.get('objective')} ({m.get('horizon_seconds')}s)  |  "
+                f"Exploratory Reference Only (NOT a promoted strategy)",
+                f"Artifact SHA-256: {str(m.get('artifact_sha256', ''))[:16]}...  |  "
+                f"Dev Dataset: {m.get('dataset_id')}  |  Train Samples: {m.get('train_samples')}",
+                f"Eval Cutoff (Strictly Post-Cutoff Required): {cutoff}",
+                f"Declared Benchmarks: {', '.join(m.get('declared_benchmarks', []))}",
+                f"Execution Authority: {m.get('execution_authority')}  |  Disposition: {m.get('disposition')}",
+                "",
+            ]
+            summary_file = self.root / DEFAULT_FORWARD_MODELS_DIR / fid / "cumulative_summary.json"
+            if summary_file.is_file():
+                try:
+                    s = json.loads(summary_file.read_text(encoding="utf-8"))
+                    hm = s.get("hgb_metrics", {})
+                    lines.extend([
+                        "--- Cumulative Post-Cutoff Forward Evaluation ---",
+                        f"Status: {s.get('status')}  |  Sufficient: {s.get('sufficient_for_decision')}  |  "
+                        f"Distinct Days: {s.get('distinct_eval_days')}",
+                        f"Total Obs: {s.get('total_observations')} (Non-Ov: {s.get('non_overlapping_observations')}, "
+                        f"New: {s.get('newly_evaluated_count')}, Dup Skipped: {s.get('skipped_duplicate_count')}, "
+                        f"Pre-Cutoff Excluded: {s.get('excluded_before_cutoff_count')})",
+                    ])
+                    if hm:
+                        lines.append(
+                            f"HGB Regressor: RMSE={hm.get('rmse'):.4e}, MAE={hm.get('mae'):.4e}, "
+                            f"R2={hm.get('r2'):.4f} | Non-Ov R2={hm.get('non_overlapping_r2'):.4f}"
+                        )
+                    for b_name, b_cmp in s.get("benchmark_comparisons", {}).items():
+                        lines.append(
+                            f"  vs {b_name}: dRMSE_NonOv={b_cmp.get('hgb_non_ov_rmse_reduction_pct'):+.2f}%, "
+                            f"95%CI={b_cmp.get('drmse_95ci')}, Holm_p={b_cmp.get('holm_p')}"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    lines.append(f"Failed reading cumulative summary: {exc}")
+            else:
+                lines.append("No post-cutoff dispersion observations evaluated yet.")
+            self._write_text(self.fwd_detail_text, "\n".join(lines))
+            return
+
         lines = [
             f"FROZEN REFERENCE MODEL: {fid}",
             f"Bundle SHA-256: {str(m.get('bundle_sha256', ''))[:16]}...  |  "
@@ -2113,8 +2198,61 @@ class ModelLaboratoryPanel:
 
         self.dashboard.executor.submit(_run)
 
+    def _freeze_dispersion_action(self) -> None:
+        ds_id = self.fwd_disp_dev_combo.get().strip()
+        obj = self.fwd_disp_obj_combo.get().strip() or "VOLATILITY"
+        if not ds_id:
+            messagebox.showwarning(
+                "Missing S5 Dataset", "Prepare or select a development S5 dataset first."
+            )
+            return
+        spec = DispersionReferenceSpec(dataset_id=ds_id, objective=obj)
+
+        def _run() -> None:
+            frozen = freeze_dispersion_reference(self.root, spec)
+
+            def _done() -> None:
+                self._refresh_forward_models(select_id=frozen["frozen_model_id"])
+                messagebox.showinfo(
+                    "Frozen Dispersion Reference Created",
+                    f"Frozen: {frozen['frozen_model_id']}\n"
+                    f"Objective: {obj} (300s) | Cutoff TS: {frozen['eval_cutoff_ts']}\n"
+                    "Authority: NONE (Exploratory Reference Only)",
+                )
+
+            self.frame.after(0, _done)
+
+        self.dashboard.executor.submit(_run)
+
     def _evaluate_forward_action(self) -> None:
         fid = self.fwd_model_combo.get().strip()
+        m_meta = self._fwd_models_by_id.get(fid, {})
+        if m_meta.get("bundle_type") == "DISPERSION_REGRESSION":
+            ds_id = self.fwd_disp_eval_combo.get().strip()
+            if not fid or not ds_id:
+                messagebox.showwarning(
+                    "Selection Required", "Select a frozen dispersion model and a fresh S5 dataset."
+                )
+                return
+
+            def _run_disp() -> None:
+                res = evaluate_dispersion_forward_incremental(self.root, fid, ds_id)
+
+                def _done_disp() -> None:
+                    self._refresh_forward_models(select_id=fid)
+                    messagebox.showinfo(
+                        "Dispersion Forward Evaluation Complete",
+                        f"Evaluated {res['newly_evaluated_count']} new post-cutoff obs "
+                        f"(skipped {res['skipped_duplicate_count']} dups, "
+                        f"excluded {res['excluded_before_cutoff_count']} pre-cutoff).\n"
+                        f"Status: {res['status']}",
+                    )
+
+                self.frame.after(0, _done_disp)
+
+            self.dashboard.executor.submit(_run_disp)
+            return
+
         eval_id = self.fwd_eval_combo.get().strip()
         if not fid or not eval_id:
             messagebox.showwarning(

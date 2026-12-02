@@ -2259,7 +2259,15 @@ class CollectionCenterPanel:
             text=f"Elapsed: {self._format_hms(el_s)} | Remaining: {self._format_hms(rem_s)}"
         )
         self.progress_bar["value"] = pct
-        self.lbl_candles.config(text=f"{total_rx} rx / {persisted} persisted")
+        by_inst = st.get("by_instrument")
+        if isinstance(by_inst, dict) and by_inst:
+            inst_txt = " | ".join(
+                f"{v.get('symbol')}: {v.get('total_updates', 0)}/{v.get('persisted_updates', 0)}"
+                for v in by_inst.values()
+            )
+            self.lbl_candles.config(text=inst_txt)
+        else:
+            self.lbl_candles.config(text=f"{total_rx} rx / {persisted} persisted")
         self.lbl_cursor.config(text=f"{conn_state} | reconnects={rec_attempts}")
         self.lbl_receipts.config(text=f"last={last_rx}")
 
@@ -2275,12 +2283,15 @@ class CollectionCenterPanel:
                 "Select an authorized vault account before observing live candle updates.",
             )
             return
-        aid = self._selected_hr_active_ids()[0]
+        aids = self._selected_hr_active_ids()
+        is_sync = len(aids) > 1
+        aid = aids[0]
         dur_sec = self._selected_live_duration_seconds()
         dur_min = dur_sec // 60
+        target_desc = f"active_ids={aids} (synchronized)" if is_sync else f"active_id={aid}"
         if not messagebox.askyesno(
             "Confirm Live Observation",
-            f"Passively observe live candle-generated updates for active_id={aid} for {dur_min}m ({dur_sec}s)?\n"
+            f"Passively observe live candle-generated updates for {target_desc} for {dur_min}m ({dur_sec}s)?\n"
             "Persists every update to data/live_observations/. Click Stop / Pause anytime to end early.",
         ):
             return
@@ -2306,7 +2317,7 @@ class CollectionCenterPanel:
         self.lbl_status_badge.config(text="LIVE OBS CONNECTING...", foreground="#17324d")
         self.lbl_elapsed.config(text=f"Elapsed: 00:00:00 | Remaining: {self._format_hms(dur_sec)}")
         self._log(
-            f"Starting {dur_sec}s passive live candle-generated observation (active_id={aid})..."
+            f"Starting {dur_sec}s passive live candle-generated observation ({target_desc})..."
         )
 
         def _worker() -> None:
@@ -2315,6 +2326,7 @@ class CollectionCenterPanel:
             from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
             from iqoption_research.market_data.high_res_diagnostics import (
                 observe_live_candle_updates,
+                observe_synchronized_live_candles,
                 save_high_res_evidence,
             )
 
@@ -2323,23 +2335,42 @@ class CollectionCenterPanel:
                     saved_credentials=True, account_id=selected_account_id
                 )
                 try:
-                    res = await observe_live_candle_updates(
-                        client,
-                        active_id=aid,
-                        size=60,
-                        duration_seconds=dur_sec,
-                        root=self.coordinator.repo_root,
-                        reconnect_factory=lambda: _connect_live_client(
-                            saved_credentials=True, account_id=selected_account_id
-                        ),
-                        status_cb=lambda st: self._dispatch_to_ui(
-                            lambda _st=st: self._apply_live_status(_st)
-                        ),
-                        cancel_check=lambda: self._cancel_requested,
-                    )
-                    out = save_high_res_evidence(
-                        self.coordinator.repo_root, res, prefix="live_candle_obs"
-                    )
+                    if is_sync:
+                        res = await observe_synchronized_live_candles(
+                            client,
+                            active_ids=tuple(aids),
+                            size=60,
+                            duration_seconds=dur_sec,
+                            root=self.coordinator.repo_root,
+                            reconnect_factory=lambda: _connect_live_client(
+                                saved_credentials=True, account_id=selected_account_id
+                            ),
+                            status_cb=lambda st: self._dispatch_to_ui(
+                                lambda _st=st: self._apply_live_status(_st)
+                            ),
+                            cancel_check=lambda: self._cancel_requested,
+                        )
+                        out = save_high_res_evidence(
+                            self.coordinator.repo_root, res, prefix="live_sync_obs"
+                        )
+                    else:
+                        res = await observe_live_candle_updates(
+                            client,
+                            active_id=aid,
+                            size=60,
+                            duration_seconds=dur_sec,
+                            root=self.coordinator.repo_root,
+                            reconnect_factory=lambda: _connect_live_client(
+                                saved_credentials=True, account_id=selected_account_id
+                            ),
+                            status_cb=lambda st: self._dispatch_to_ui(
+                                lambda _st=st: self._apply_live_status(_st)
+                            ),
+                            cancel_check=lambda: self._cancel_requested,
+                        )
+                        out = save_high_res_evidence(
+                            self.coordinator.repo_root, res, prefix="live_candle_obs"
+                        )
                     return res, out
                 finally:
                     await cleanup()
@@ -2350,32 +2381,67 @@ class CollectionCenterPanel:
                 def _done() -> None:
                     if not self._finish_operation(generation):
                         return
-                    self._apply_live_status({
-                        "status": res["status"],
-                        "elapsed_seconds": dur_sec
-                        if res["status"] == "OBSERVATION_COMPLETE"
-                        else 0,
-                        "remaining_seconds": 0
-                        if res["status"] == "OBSERVATION_COMPLETE"
-                        else dur_sec,
-                        "progress_pct": 100.0
-                        if res["status"] == "OBSERVATION_COMPLETE"
-                        else float(self.progress_bar["value"]),
-                        "total_updates": res["total_updates"],
-                        "persisted_updates": res.get("persisted_updates", res["total_updates"]),
-                        "connection_state": res["status"],
-                        "reconnect_attempts": res.get("session_reconnect_attempts", 0),
-                        "last_received_utc": res.get("last_received_utc"),
-                    })
-                    self._log(
-                        f"Live observation {res['status']}: updates={res['total_updates']} | "
-                        f"persisted={res.get('persisted_updates', res['total_updates'])} | "
-                        f"partial={res['partial_updates_count']} | completed={res['completed_updates_count']} | "
-                        f"price_changes={res['price_change_updates_count']} | "
-                        f"genuine_bid_ask={res['genuine_bid_ask_updates_count']} | "
-                        f"reconnects={res.get('session_reconnect_attempts', 0)} | "
-                        f"chunks={len(res.get('chunk_files', []))} -> {out_path}"
-                    )
+                    if is_sync:
+                        sess = res.get("sessions", {})
+                        by_inst = {
+                            k: {
+                                "symbol": v.get("symbol"),
+                                "total_updates": v.get("total_updates", 0),
+                                "persisted_updates": v.get("persisted_updates", 0),
+                            }
+                            for k, v in sess.items()
+                        }
+                        tot_rx = sum(v.get("total_updates", 0) for v in sess.values())
+                        tot_p = sum(v.get("persisted_updates", 0) for v in sess.values())
+                        self._apply_live_status({
+                            "status": res["status"],
+                            "elapsed_seconds": dur_sec if res["status"] == "OBSERVATION_COMPLETE" else 0,
+                            "remaining_seconds": 0 if res["status"] == "OBSERVATION_COMPLETE" else dur_sec,
+                            "progress_pct": 100.0 if res["status"] == "OBSERVATION_COMPLETE" else float(self.progress_bar["value"]),
+                            "total_updates": tot_rx,
+                            "persisted_updates": tot_p,
+                            "by_instrument": by_inst,
+                            "connection_state": res["status"],
+                            "reconnect_attempts": res.get("session_reconnect_attempts", 0),
+                            "last_received_utc": res.get("ended_at_utc"),
+                        })
+                        inst_summary = " | ".join(
+                            f"{v['symbol']}: rx={v['total_updates']}, persisted={v['persisted_updates']}, "
+                            f"chunks={len(v.get('chunk_files', []))}"
+                            for v in sess.values()
+                        )
+                        self._log(
+                            f"Synchronized live observation {res['status']}: {inst_summary} | "
+                            f"reconnects={res.get('session_reconnect_attempts', 0)} | "
+                            f"campaign={res.get('campaign_dir')} | evidence={out_path}"
+                        )
+                    else:
+                        self._apply_live_status({
+                            "status": res["status"],
+                            "elapsed_seconds": dur_sec
+                            if res["status"] == "OBSERVATION_COMPLETE"
+                            else 0,
+                            "remaining_seconds": 0
+                            if res["status"] == "OBSERVATION_COMPLETE"
+                            else dur_sec,
+                            "progress_pct": 100.0
+                            if res["status"] == "OBSERVATION_COMPLETE"
+                            else float(self.progress_bar["value"]),
+                            "total_updates": res["total_updates"],
+                            "persisted_updates": res.get("persisted_updates", res["total_updates"]),
+                            "connection_state": res["status"],
+                            "reconnect_attempts": res.get("session_reconnect_attempts", 0),
+                            "last_received_utc": res.get("last_received_utc"),
+                        })
+                        self._log(
+                            f"Live observation {res['status']}: updates={res['total_updates']} | "
+                            f"persisted={res.get('persisted_updates', res['total_updates'])} | "
+                            f"partial={res['partial_updates_count']} | completed={res['completed_updates_count']} | "
+                            f"price_changes={res['price_change_updates_count']} | "
+                            f"genuine_bid_ask={res['genuine_bid_ask_updates_count']} | "
+                            f"reconnects={res.get('session_reconnect_attempts', 0)} | "
+                            f"chunks={len(res.get('chunk_files', []))} -> {out_path}"
+                        )
 
                 self._dispatch_to_ui(_done)
             except Exception as exc:  # noqa: BLE001

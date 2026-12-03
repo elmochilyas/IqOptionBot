@@ -199,7 +199,7 @@ class MultiAssetBackfillCoordinator:
                     dm = ResearchDatasetManager(self.coordinator.repo_root)
                     covering = [
                         s.manifest.snapshot_id
-                        for s in dm.list_snapshots()
+                        for s in dm.list_snapshots(exclude_confirmatory=True)
                         if s.manifest.symbol == sym
                         and s.manifest.candle_size_seconds == timeframe_seconds
                         and s.manifest.to_ts > req_s

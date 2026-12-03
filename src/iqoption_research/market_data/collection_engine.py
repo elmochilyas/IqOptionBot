@@ -2655,7 +2655,7 @@ class HistoricalCollectionCoordinator:
     ) -> list[MissingInterval]:
         """Analyze local catalog and snapshot coverage to isolate missing intervals."""
         dataset_mgr = ResearchDatasetManager(self.repo_root)
-        snapshots = dataset_mgr.list_snapshots()
+        snapshots = dataset_mgr.list_snapshots(exclude_confirmatory=True)
         expected_active_id = int(InstrumentRegistry.get(symbol).active_id)
 
         existing_timestamps: set[int] = set()
@@ -2748,6 +2748,20 @@ class HistoricalCollectionCoordinator:
 
         if end_ts <= start_ts:
             raise ValueError(f"end_utc ({end_utc}) must be strictly after start_utc ({start_utc})")
+        if timeframe_seconds <= 0:
+            raise ValueError("timeframe_seconds must be positive")
+        if start_ts % timeframe_seconds or end_ts % timeframe_seconds:
+            raise ValueError(
+                f"Collection boundaries must align to {timeframe_seconds}s candle boundaries."
+            )
+        latest_closed_boundary = int(datetime.now(UTC).timestamp()) // timeframe_seconds
+        latest_closed_boundary *= timeframe_seconds
+        if end_ts > latest_closed_boundary:
+            raise ValueError(
+                f"end_utc ({end_utc}) extends beyond the latest completed "
+                f"{timeframe_seconds}s candle boundary "
+                f"({datetime.fromtimestamp(latest_closed_boundary, UTC).isoformat()})."
+            )
 
         canonical_symbol = InstrumentRegistry.normalize_symbol(symbol)
         missing = self.inspect_coverage(canonical_symbol, start_ts, end_ts, timeframe_seconds)

@@ -229,7 +229,7 @@ def list_compatible_m1_references(
 ) -> list[dict[str, Any]]:
     """Return verified M1 snapshots for `symbol` ranked by overlapping complete S5 minutes."""
     manager = ResearchDatasetManager(root)
-    all_snaps = manager.list_snapshots()
+    all_snaps = manager.list_snapshots(exclude_confirmatory=True)
     s5_snaps = [
         s for s in all_snaps if s.manifest.symbol == symbol and s.manifest.candle_size_seconds == 5
     ]
@@ -325,7 +325,9 @@ def verify_5s_snapshot_against_m1_snapshot(
 ) -> dict[str, Any]:
     """Load a verified 5s snapshot and a verified M1 snapshot for the same symbol and compare."""
     manager = ResearchDatasetManager(root)
-    snapshots = {s.manifest.snapshot_id: s for s in manager.list_snapshots()}
+    snapshots = {
+        s.manifest.snapshot_id: s for s in manager.list_snapshots(exclude_confirmatory=True)
+    }
     if s5_snapshot_id not in snapshots:
         raise KeyError(f"5s snapshot not found: {s5_snapshot_id}")
     if m1_snapshot_id not in snapshots:

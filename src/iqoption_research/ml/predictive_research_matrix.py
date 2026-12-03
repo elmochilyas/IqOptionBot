@@ -57,6 +57,7 @@ from iqoption_research.research.reservations import (
 )
 
 DEFAULT_MATRIX_DIR: Final[Path] = Path("data/research_matrix")
+MAX_FEATURE_LOOKBACK_SECONDS: Final[int] = 900
 
 
 class ResearchObjective(StrEnum):
@@ -296,9 +297,9 @@ def _build_m1_based_samples(
         if invalid[i]:
             continue
         f_ts = int(m1.to_ts)
-        # Feature lookback starts at f_ts - 900 for HAR/rolling benchmarks, target ends at f_ts + horizon_s
+        # Feature lookback starts at the shared maximum history window.
         feat_start_ts = (
-            f_ts - 900
+            f_ts - MAX_FEATURE_LOOKBACK_SECONDS
             if config.objective in {ResearchObjective.VOLATILITY, ResearchObjective.MAGNITUDE_ABS}
             else f_ts - 300
         )
@@ -348,8 +349,11 @@ def _build_m1_based_samples(
         elif config.objective == ResearchObjective.VOLATILITY:
             n_s5 = horizon_s // 5
             fut_bars = [s5_by_from.get(f_ts + k * 5) for k in range(n_s5)]
-            # Require contiguous 900s (180 S5 bars) causal lookback so HAR, EWMA, and models share exact timestamps
-            past_180 = [s5_by_from.get(f_ts - 900 + k * 5) for k in range(180)]
+            # Require a contiguous causal lookback shared by all dispersion features.
+            past_180 = [
+                s5_by_from.get(f_ts - MAX_FEATURE_LOOKBACK_SECONDS + k * 5)
+                for k in range(MAX_FEATURE_LOOKBACK_SECONDS // 5)
+            ]
             if any(b is None for b in fut_bars) or any(b is None for b in past_180):
                 continue
             fut_ok = [b for b in fut_bars if b is not None]

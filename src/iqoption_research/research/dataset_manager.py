@@ -39,6 +39,7 @@ from iqoption_research.market_data.sessions import (
 )
 from iqoption_research.models.market import Candle
 from iqoption_research.research.prospective import digest
+from iqoption_research.research.reservations import R3_END, R3_START
 
 logger = logging.getLogger(__name__)
 
@@ -1342,7 +1343,12 @@ class ResearchDatasetManager:
         partition_manifest["manifest_path"] = str(out_path)
         return partition_manifest
 
-    def list_snapshots(self, base_dir: Path | None = None) -> list[ResearchDatasetSnapshot]:
+    def list_snapshots(
+        self,
+        base_dir: Path | None = None,
+        *,
+        exclude_confirmatory: bool = False,
+    ) -> list[ResearchDatasetSnapshot]:
         """Scan and verify existing research dataset snapshots."""
         snapshots_dir = (
             base_dir.resolve()
@@ -1362,6 +1368,13 @@ class ResearchDatasetManager:
                 continue
             try:
                 data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                if exclude_confirmatory:
+                    start_ts = int(data["from_ts"])
+                    end_ts = int(data["to_ts"])
+                    r3_start_ts = int(datetime.fromisoformat(R3_START).timestamp())
+                    r3_end_ts = int(datetime.fromisoformat(R3_END).timestamp())
+                    if start_ts <= r3_end_ts and end_ts >= r3_start_ts:
+                        continue
                 claimed_sha = data.get("manifest_sha256")
                 clean_data = {k: v for k, v in data.items() if k != "manifest_sha256"}
                 if (

@@ -92,6 +92,10 @@ def resolve_effective_prospective_cutoff(
         actual_sha = _amendment_payload_sha256(amendment)
         if not expected_sha or actual_sha != expected_sha:
             raise ValueError(f"Cutoff amendment SHA-256 mismatch in {amend_path}")
+        if str(amendment.get("frozen_model_id", "")) != str(manifest["frozen_model_id"]):
+            raise ValueError(f"Cutoff amendment frozen_model_id mismatch in {amend_path}")
+        if str(amendment.get("artifact_sha256", "")) != str(manifest["artifact_sha256"]):
+            raise ValueError(f"Cutoff amendment artifact_sha256 mismatch in {amend_path}")
         manifest_sha = _sha256_file(bundle_dir / "manifest.json")
         if str(amendment.get("manifest_sha256", "")) != manifest_sha:
             raise ValueError(f"Cutoff amendment manifest_sha256 mismatch in {amend_path}")

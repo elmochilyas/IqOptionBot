@@ -133,6 +133,7 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(
     )
     assert vol_dashboard["available"] is True
     assert vol_dashboard["summary"]["total_observations"] == fr_res["total_observations"]
+    assert len(vol_dashboard["daily_series"]) == vol_dashboard["summary"]["distinct_eval_days"]
     dashboard_text = OverviewPanel._format_research_campaign(campaign, {})
     assert "vs har_vol_300s" in dashboard_text
     assert "non-overlap R²=" in dashboard_text

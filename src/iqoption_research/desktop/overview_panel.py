@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import tkinter as tk
 from collections.abc import Callable
 from pathlib import Path
@@ -238,8 +239,11 @@ class OverviewPanel(ttk.Frame):
 
         campaign_detail = ttk.Frame(cb, style="Surface.TFrame")
         campaign_detail.pack(fill="x", pady=(0, SPACING["xs"]))
+        campaign_text = ttk.Frame(campaign_detail, style="Surface.TFrame")
+        campaign_text.pack(side="left", fill="x", expand=True)
         self._research_campaign = tk.Text(
-            campaign_detail,
+            campaign_text,
+            width=50,
             height=5,
             wrap="word",
             font=FONT_SMALL,
@@ -252,7 +256,7 @@ class OverviewPanel(ttk.Frame):
             insertbackground=COLORS["text"],
         )
         campaign_scroll = ttk.Scrollbar(
-            campaign_detail, orient="vertical", command=self._research_campaign.yview
+            campaign_text, orient="vertical", command=self._research_campaign.yview
         )
         self._research_campaign.configure(yscrollcommand=campaign_scroll.set, state="disabled")
         self._research_campaign.pack(side="left", fill="x", expand=True)
@@ -260,6 +264,14 @@ class OverviewPanel(ttk.Frame):
         self._research_campaign.configure(state="normal")
         self._research_campaign.insert("1.0", "Research campaign evidence: N/A")
         self._research_campaign.configure(state="disabled")
+        self._campaign_chart = tk.Canvas(
+            campaign_detail,
+            width=180,
+            height=83,
+            background=COLORS["surface"],
+            highlightthickness=0,
+        )
+        self._campaign_chart.pack(side="right", fill="y", padx=(SPACING["xs"], 0))
 
         daily_actions = ttk.Frame(cb, style="Surface.TFrame")
         daily_actions.pack(fill="x", pady=(0, SPACING["xs"]))
@@ -451,6 +463,7 @@ class OverviewPanel(ttk.Frame):
         self._research_campaign.insert("1.0", self._format_research_campaign(campaign, plan))
         self._research_campaign.configure(state="disabled")
         self._research_campaign.yview_moveto(0)
+        self._draw_research_chart(campaign.get("references", []))
 
         ops = snap.get("operations") or []
         if ops:
@@ -522,6 +535,86 @@ class OverviewPanel(ttk.Frame):
             "Minimum counts track sufficiency only; they do not establish statistical significance."
         )
         return "\n".join(lines)
+
+    def _draw_research_chart(self, references: list[dict[str, Any]]) -> None:
+        canvas = self._campaign_chart
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 180)
+        height = max(canvas.winfo_height(), 83)
+        dates = sorted({
+            str(point["date"])
+            for reference in references
+            for point in reference.get("daily_series", [])
+            if point.get("date")
+            and isinstance(point.get("rmse"), (int, float))
+            and math.isfinite(float(point["rmse"]))
+        })
+        if not dates:
+            canvas.create_text(
+                width // 2,
+                height // 2,
+                text="Daily RMSE: N/A",
+                fill=COLORS["muted"],
+                font=FONT_SMALL,
+            )
+            return
+
+        colors = {"VOLATILITY": COLORS["accent_hi"], "MAGNITUDE_ABS": COLORS["warning"]}
+        series_by_date = {
+            reference.get("objective"): {
+                str(point["date"]): float(point["rmse"])
+                for point in reference.get("daily_series", [])
+                if point.get("date")
+                and isinstance(point.get("rmse"), (int, float))
+                and math.isfinite(float(point["rmse"]))
+            }
+            for reference in references
+        }
+        values = [value for series in series_by_date.values() for value in series.values()]
+        low, high = min(values), max(values)
+        if high <= low:
+            low, high = max(0.0, low * 0.9), high * 1.1 + 1e-12
+        left, right, top, bottom = 28, width - 8, 24, height - 16
+        x_for = {
+            day: left + (right - left) * index / max(1, len(dates) - 1)
+            for index, day in enumerate(dates)
+        }
+        for objective, series in series_by_date.items():
+            points = [
+                (
+                    x_for[day],
+                    bottom - (value - low) / (high - low) * (bottom - top),
+                )
+                for day, value in series.items()
+                if day in x_for
+            ]
+            color = colors.get(str(objective), COLORS["text_secondary"])
+            if len(points) > 1:
+                flattened = [coord for point in points for coord in point]
+                canvas.create_line(*flattened, fill=color, width=2)
+            for x, y in points:
+                canvas.create_oval(x - 2, y - 2, x + 2, y + 2, fill=color, outline=color)
+        canvas.create_text(left, 9, text="Daily RMSE", anchor="w", fill=COLORS["text_secondary"], font=FONT_SMALL)
+        canvas.create_text(left, height - 4, text=dates[0], anchor="sw", fill=COLORS["muted"], font=("Segoe UI", 7))
+        canvas.create_text(right, height - 4, text=dates[-1], anchor="se", fill=COLORS["muted"], font=("Segoe UI", 7))
+        legend_x = max(left + 65, right - 102)
+        for offset, objective in enumerate(("VOLATILITY", "MAGNITUDE_ABS")):
+            canvas.create_line(
+                legend_x + offset * 54,
+                9,
+                legend_x + offset * 54 + 8,
+                9,
+                fill=colors[objective],
+                width=2,
+            )
+            canvas.create_text(
+                legend_x + offset * 54 + 11,
+                9,
+                text="VOL" if objective == "VOLATILITY" else "ABS",
+                anchor="w",
+                fill=COLORS["text_secondary"],
+                font=("Segoe UI", 7),
+            )
 
     def set_daily_operation_active(self, active: bool, status: str | None = None) -> None:
         self._daily_operation_active = active

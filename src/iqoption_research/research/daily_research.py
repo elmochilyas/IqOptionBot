@@ -844,6 +844,7 @@ def read_research_campaign(root: Path) -> dict[str, Any]:
                     f"Cumulative summary identity/count mismatch for {frozen_model_id}"
                 )
             daily_metrics: dict[str, Any] | None = None
+            daily_series: list[dict[str, Any]] = []
             prediction_path = bundle_dir / "predictions" / "cumulative_predictions.parquet"
             prediction_manifest_path = (
                 bundle_dir / "predictions" / "cumulative_predictions.manifest.json"
@@ -860,6 +861,15 @@ def read_research_campaign(root: Path) -> dict[str, Any]:
                     day = predictions["decision_ts"].map(
                         lambda ts: datetime.fromtimestamp(int(ts), UTC).strftime("%Y-%m-%d")
                     )
+                    for eval_date, indices in day.groupby(day).groups.items():
+                        daily_rows = predictions.loc[indices]
+                        daily_series.append({
+                            "date": str(eval_date),
+                            "rmse": float(
+                                ((daily_rows["y_true"] - daily_rows["pred_hgb"]) ** 2).mean()
+                                ** 0.5
+                            ),
+                        })
                     last_date = str(day.max())
                     last = predictions.loc[day == last_date]
                     daily_metrics = {
@@ -884,6 +894,7 @@ def read_research_campaign(root: Path) -> dict[str, Any]:
                 "effective_prospective_cutoff_utc": _iso(cutoff_ts),
                 "summary": summary,
                 "daily_metrics": daily_metrics,
+                "daily_series": daily_series,
                 "evidence_path": str(bundle_dir / f"evidence_export_{frozen_model_id}.json"),
             })
         except Exception as exc:  # noqa: BLE001 - show invalid or incomplete persisted evidence as N/A

@@ -33,7 +33,7 @@ scrub_credential_environment()
 SEALED_PATHS = install_sealed_read_guard(Path(__file__).resolve().parents[1])
 
 
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+def _skip_private_and_unavailable_environment_tests(items: list[pytest.Item]) -> None:
     """Skip tests whose required private research bundle is intentionally local-only."""
     root = Path(__file__).resolve().parents[1]
     private_model = root / "data" / "phase13" / "candidate_models" / "candidate_h1_rf"
@@ -274,6 +274,7 @@ _PRIMARY_LAYER_MARKERS = frozenset({"unit", "integration", "desktop", "e2e", "pe
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Enforce strict test-layer classification for every collected test."""
+    _skip_private_and_unavailable_environment_tests(items)
     tests_root = Path(__file__).resolve().parent
     unclassified: list[str] = []
 

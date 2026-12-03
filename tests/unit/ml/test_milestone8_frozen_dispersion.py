@@ -39,8 +39,8 @@ def _build_dev_and_fresh_datasets(tmp_path: Path) -> tuple[str, str]:
     # Dev window: 2026-12-01T00:00:00Z .. +300m (strictly inside R2, before R3)
     dev_base = int(datetime(2026, 12, 1, 0, 0, tzinfo=UTC).timestamp())
     s5_dev, m1_dev = _synthetic_s5_and_m1(dev_base, 300)
-    # Fresh window: 2026-12-03T00:00:00Z .. +240m (strictly after current UTC freeze time & inside R2)
-    fresh_base = int(datetime(2026, 12, 3, 0, 0, tzinfo=UTC).timestamp())
+    # Fresh window: 2026-12-10T00:00:00Z .. +240m (strictly inside R2, well after freeze cutoff)
+    fresh_base = int(datetime(2026, 12, 10, 0, 0, tzinfo=UTC).timestamp())
     s5_fr, m1_fr = _synthetic_s5_and_m1(fresh_base, 240)
 
     cat = DatasetCatalog(tmp_path / "data" / "datasets" / "catalog.db")
@@ -118,7 +118,7 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(tmp_path: Path) ->
     }
 
     # 7. Cutoff amendment + tamper detection on cutoff_amendment.json and artifact.joblib
-    new_cutoff = int(datetime(2026, 12, 4, 0, 0, tzinfo=UTC).timestamp())
+    new_cutoff = int(datetime(2026, 12, 11, 0, 0, tzinfo=UTC).timestamp())
     amend = amend_dispersion_prospective_cutoff(tmp_path, vol_man["frozen_model_id"], new_cutoff)
     eff_ts, loaded_amend = resolve_effective_prospective_cutoff(
         Path(vol_man["bundle_dir"]), vol_man
@@ -160,6 +160,25 @@ def test_desktop_forward_dispersion_controls_wired(tmp_path: Path) -> None:
         assert hasattr(lab, "fwd_disp_dev_combo")
         assert hasattr(lab, "fwd_disp_eval_combo")
         assert hasattr(lab, "btn_freeze_disp")
+
+        # Create two S5 datasets after panel initialization
+        dev_id, fresh_id = _build_dev_and_fresh_datasets(tmp_path)
+
+        # Refresh Datasets (refresh()) discovers both
+        lab.refresh()
+        assert dev_id in list(lab.fwd_disp_eval_combo["values"])
+        assert fresh_id in list(lab.fwd_disp_eval_combo["values"])
+
+        # Valid existing selection is preserved on generic refresh / tab switch
+        lab.fwd_disp_eval_combo.set(dev_id)
+        lab.sub_notebook.select(lab.forward_eval_frame)
+        lab._on_sub_tab_changed()
+        assert lab.fwd_disp_eval_combo.get() == dev_id
+
+        # Explicit select_id (e.g. after Prepare S5 Dataset) selects the new dataset
+        lab._refresh_s5_dataset_selectors(select_id=fresh_id)
+        assert lab.fwd_disp_eval_combo.get() == fresh_id
+        assert lab.fwd_disp_dev_combo.get() == fresh_id
     finally:
         executor.shutdown(wait=False)
         with contextlib.suppress(tk.TclError):

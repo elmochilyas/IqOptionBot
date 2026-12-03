@@ -189,6 +189,7 @@ class ModelLaboratoryPanel:
         self.forward_eval_frame = ttk.Frame(self.sub_notebook, padding=10)
         self.sub_notebook.add(self.forward_eval_frame, text="Forward Evaluation")
         self._build_forward_eval_tab()
+        self.sub_notebook.bind("<<NotebookTabChanged>>", self._on_sub_tab_changed)
 
         # Tab 6: Multi-Horizon & Regimes (Phase 43)
         self.mh_frame = ttk.Frame(self.sub_notebook, padding=10)
@@ -671,6 +672,8 @@ class ModelLaboratoryPanel:
         with contextlib.suppress(Exception):
             snaps = self.manager.list_snapshots()
             self._apply_snapshot_list(snaps, select_snapshot_id=select_snapshot_id)
+        with contextlib.suppress(Exception):
+            self._refresh_s5_dataset_selectors()
         if self.busy():
             return
         if hasattr(self, "dataset_status_label"):
@@ -1993,7 +1996,12 @@ class ModelLaboratoryPanel:
         self.fwd_disp_obj_combo.set("VOLATILITY")
         self.fwd_disp_obj_combo.pack(side="left", padx=(0, 8))
         ttk.Label(disp_row, text="Dev S5 Dataset:").pack(side="left", padx=(0, 4))
-        self.fwd_disp_dev_combo = ttk.Combobox(disp_row, state="readonly", width=36)
+        self.fwd_disp_dev_combo = ttk.Combobox(
+            disp_row,
+            state="readonly",
+            width=36,
+            postcommand=self._refresh_s5_dataset_selectors,
+        )
         self.fwd_disp_dev_combo.pack(side="left", padx=(0, 8))
         self.btn_freeze_disp = ttk.Button(
             disp_row,
@@ -2029,7 +2037,12 @@ class ModelLaboratoryPanel:
         e2_row = ttk.Frame(eval_box)
         e2_row.pack(fill="x", pady=(4, 0))
         ttk.Label(e2_row, text="Fresh S5 Dataset (Dispersion):").pack(side="left", padx=(0, 4))
-        self.fwd_disp_eval_combo = ttk.Combobox(e2_row, state="readonly", width=38)
+        self.fwd_disp_eval_combo = ttk.Combobox(
+            e2_row,
+            state="readonly",
+            width=38,
+            postcommand=self._refresh_s5_dataset_selectors,
+        )
         self.fwd_disp_eval_combo.pack(side="left", padx=(0, 8))
 
         self.fwd_detail_text = tk.Text(
@@ -2048,16 +2061,28 @@ class ModelLaboratoryPanel:
         self.fwd_detail_text.pack(fill="both", expand=True)
         self._refresh_forward_models()
 
-    def _refresh_forward_models(self, select_id: str | None = None) -> None:
+    def _on_sub_tab_changed(self, _event: object = None) -> None:
+        with contextlib.suppress(Exception):
+            if self.sub_notebook.select() == str(self.forward_eval_frame):
+                self._refresh_s5_dataset_selectors()
+
+    def _refresh_s5_dataset_selectors(self, select_id: str | None = None) -> None:
         s5_ids = [m.dataset_id for m in list_s5_research_datasets(self.root)]
-        if hasattr(self, "fwd_disp_dev_combo"):
-            self.fwd_disp_dev_combo.configure(values=s5_ids)
-            if s5_ids and self.fwd_disp_dev_combo.get() not in s5_ids:
-                self.fwd_disp_dev_combo.set(s5_ids[-1])
-        if hasattr(self, "fwd_disp_eval_combo"):
-            self.fwd_disp_eval_combo.configure(values=s5_ids)
-            if s5_ids and self.fwd_disp_eval_combo.get() not in s5_ids:
-                self.fwd_disp_eval_combo.set(s5_ids[-1])
+        for attr in ("fwd_disp_dev_combo", "fwd_disp_eval_combo"):
+            combo = getattr(self, attr, None)
+            if combo is None:
+                continue
+            combo.configure(values=s5_ids)
+            if not s5_ids:
+                combo.set("")
+                continue
+            if select_id and select_id in s5_ids:
+                combo.set(select_id)
+            elif combo.get() not in s5_ids:
+                combo.set(s5_ids[-1])
+
+    def _refresh_forward_models(self, select_id: str | None = None) -> None:
+        self._refresh_s5_dataset_selectors()
 
         models = list_frozen_forward_models(self.root)
         self._fwd_models_by_id = {str(m["frozen_model_id"]): m for m in models}
@@ -2251,6 +2276,8 @@ class ModelLaboratoryPanel:
                     self._refresh_forward_models(select_id=fid)
                     messagebox.showinfo(
                         "Dispersion Forward Evaluation Complete",
+                        f"Frozen Model: {fid}\n"
+                        f"Fresh S5 Dataset: {ds_id}\n"
                         f"Evaluated {res['newly_evaluated_count']} new post-cutoff obs "
                         f"(skipped {res['skipped_duplicate_count']} dups, "
                         f"excluded {res['excluded_before_cutoff_count']} pre-cutoff).\n"
@@ -2520,6 +2547,7 @@ class ModelLaboratoryPanel:
         ds_dir = self.root / DEFAULT_HIGH_RES_DATASETS_DIR / m.dataset_id
         self._last_prepared_hr_dataset_id = m.dataset_id
         self._last_prepared_hr_dataset_dir = ds_dir
+        self._refresh_s5_dataset_selectors(select_id=m.dataset_id)
 
         if getattr(self, "hr_status_label", None) is not None:
             self.hr_status_label.configure(

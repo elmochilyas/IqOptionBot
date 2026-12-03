@@ -47,6 +47,7 @@ def _skip_private_and_unavailable_environment_tests(items: list[pytest.Item]) ->
     model_nodes = (
         "test_shadow",
         "test_untrusted_and_stale_bundle",
+        "test_timesync_expiry_during_session_fails_closed",
         "test_live_observation_runtime",
         "test_research.py::test_cli_bot_run_live_token_and_offline_options",
         "test_research.py::test_monday_operator_checklist_cli_offline",

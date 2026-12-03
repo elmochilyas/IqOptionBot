@@ -522,7 +522,7 @@ class CollectionCenterPanel:
                 ma_presets,
                 text="5s Pilot (Nov30 2h)",
                 command=self._apply_5s_pilot_preset,
-                width=18,
+                width=12,
             )
         )
         self.btn_multi_asset_backfill = ma_presets.add(

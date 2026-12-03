@@ -595,9 +595,20 @@ class OverviewPanel(ttk.Frame):
                 canvas.create_line(*flattened, fill=color, width=2)
             for x, y in points:
                 canvas.create_oval(x - 2, y - 2, x + 2, y + 2, fill=color, outline=color)
-        canvas.create_text(left, 9, text="Daily RMSE", anchor="w", fill=COLORS["text_secondary"], font=FONT_SMALL)
-        canvas.create_text(left, height - 4, text=dates[0], anchor="sw", fill=COLORS["muted"], font=("Segoe UI", 7))
-        canvas.create_text(right, height - 4, text=dates[-1], anchor="se", fill=COLORS["muted"], font=("Segoe UI", 7))
+        canvas.create_text(
+            left, 9, text="Daily RMSE", anchor="w", fill=COLORS["text_secondary"], font=FONT_SMALL
+        )
+        canvas.create_text(
+            left, height - 4, text=dates[0], anchor="sw", fill=COLORS["muted"], font=("Segoe UI", 7)
+        )
+        canvas.create_text(
+            right,
+            height - 4,
+            text=dates[-1],
+            anchor="se",
+            fill=COLORS["muted"],
+            font=("Segoe UI", 7),
+        )
         legend_x = max(left + 65, right - 102)
         for offset, objective in enumerate(("VOLATILITY", "MAGNITUDE_ABS")):
             canvas.create_line(
@@ -625,15 +636,13 @@ class OverviewPanel(ttk.Frame):
         self.btn_cancel_daily.state(["!disabled"] if active else ["disabled"])
         if status:
             tone = (
-                "warning"
-                if active
-                else "error"
-                if status in {"FAILED", "CANCELLED"}
-                else "success"
+                "warning" if active else "error" if status in {"FAILED", "CANCELLED"} else "success"
             )
             self.kpi_collection.set(
                 value=status,
-                note="Active daily research operation" if active else "Latest daily research status",
+                note="Active daily research operation"
+                if active
+                else "Latest daily research status",
                 tone=tone,
             )
 

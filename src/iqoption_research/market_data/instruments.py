@@ -182,6 +182,11 @@ class InstrumentRegistry:
             raise UnsupportedInstrumentError("Symbol must be a string")
 
         raw = symbol.strip().upper()
+        if raw.endswith("-OP"):
+            raise UnsupportedInstrumentError(
+                "Dashed -OP symbols are reserved for legacy Blitz diagnostics; "
+                "use the canonical _OP options-product symbol."
+            )
         # Check OTC variants first before stripping separators
         is_otc_variant = (
             "OTC" in raw or raw.endswith("-OTC") or raw.endswith("_OTC") or "(OTC)" in raw

@@ -167,9 +167,9 @@ class WorkstationPanels:
         )
 
     def _on_policy_change(self, _event: object = None) -> None:
-        policy = (
-            CONTINUOUS_POLICY if self.policy_var.get() == "Continuous Read-Only" else LEGACY_POLICY
-        )
+        policy_control = getattr(self, "policy_var", None)
+        policy_name = policy_control.get() if policy_control is not None else "Continuous Read-Only"
+        policy = CONTINUOUS_POLICY if policy_name == "Continuous Read-Only" else LEGACY_POLICY
         choices = list(policy.choices())
         self.duration.configure(values=choices)
         if self.duration.get() not in choices:
@@ -272,16 +272,17 @@ class WorkstationPanels:
             return
         selected_account = self.selection.selected
         raw_duration = str(self.duration.get()).strip()
-        policy = (
-            CONTINUOUS_POLICY if self.policy_var.get() == "Continuous Read-Only" else LEGACY_POLICY
-        )
+        policy_control = getattr(self, "policy_var", None)
+        policy_name = policy_control.get() if policy_control is not None else "Continuous Read-Only"
+        policy = CONTINUOUS_POLICY if policy_name == "Continuous Read-Only" else LEGACY_POLICY
         if raw_duration.isdigit():
             selected_minutes = int(raw_duration)
             until_stopped = False
         else:
             selected_minutes_opt, until_stopped = policy.parse_choice(raw_duration)
             selected_minutes = selected_minutes_opt if selected_minutes_opt is not None else 0
-        raw_target = self.target_candles.get().strip()
+        target_control = getattr(self, "target_candles", None)
+        raw_target = target_control.get().strip() if target_control is not None else ""
         target_eligible: int | None = None
         if raw_target:
             try:
@@ -409,8 +410,9 @@ class WorkstationPanels:
                 self.message = f"Offline library failed: {type(exc).__name__}"
             self.future = None
         busy = self.busy()
+        vault_available = getattr(self, "vault_available", True)
         for control in [*self.controls, self.remember_button]:
-            if not self.vault_available and control is not self.controls[-1]:
+            if not vault_available and self.controls and control is not self.controls[-1]:
                 control.state(["disabled"])
             else:
                 control.state(["disabled" if busy else "!disabled"])

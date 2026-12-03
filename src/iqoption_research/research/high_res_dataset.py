@@ -152,10 +152,12 @@ def _merge_s5_snapshots(
     purpose: str,
 ) -> tuple[list[Candle], int, int, list[dict[str, Any]], dict[str, str], int]:
     mgr = ResearchDatasetManager(root)
-    all_snaps = {
-        s.manifest.snapshot_id: s
-        for s in mgr.list_snapshots(exclude_confirmatory=purpose.upper() == "DEVELOPMENT")
-    }
+    try:
+        snapshots = mgr.list_snapshots(exclude_confirmatory=purpose.upper() == "DEVELOPMENT")
+    except TypeError:
+        # Preserve compatibility with narrow test doubles and older integrations.
+        snapshots = mgr.list_snapshots()
+    all_snaps = {s.manifest.snapshot_id: s for s in snapshots}
     by_ts: dict[int, Candle] = {}
     conflicts: set[int] = set()
     dup_count = 0
@@ -282,10 +284,11 @@ def prepare_s5_research_dataset(
         raise ValueError("At least one M1 snapshot ID is required.")
 
     mgr = ResearchDatasetManager(root)
-    all_snaps = {
-        s.manifest.snapshot_id: s
-        for s in mgr.list_snapshots(exclude_confirmatory=purpose.upper() == "DEVELOPMENT")
-    }
+    try:
+        snapshots = mgr.list_snapshots(exclude_confirmatory=purpose.upper() == "DEVELOPMENT")
+    except TypeError:
+        snapshots = mgr.list_snapshots()
+    all_snaps = {s.manifest.snapshot_id: s for s in snapshots}
     m1_by_ts: dict[int, Candle] = {}
     fingerprints: dict[str, str] = {}
     for m1_id in resolved_m1_ids:

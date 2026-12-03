@@ -111,10 +111,7 @@ def test_daily_plan_uses_verified_coverage_by_symbol_and_timeframe(
     assert plan["requested_start_utc"] == datetime.fromtimestamp(start, UTC).isoformat()
     assert plan["requested_end_utc"] == datetime.fromtimestamp(expected_end, UTC).isoformat()
     assert plan["requested_interval_is_complete"] is True
-    by_key = {
-        (item["symbol"], item["timeframe_seconds"]): item
-        for item in plan["coverage"]
-    }
+    by_key = {(item["symbol"], item["timeframe_seconds"]): item for item in plan["coverage"]}
     assert by_key["EURUSD", 5]["verified_candles_in_campaign"] == 2
     assert by_key["EURUSD_OP", 5]["verified_candles_in_campaign"] == 1
     assert by_key["EURUSD", 60]["verified_candles_in_campaign"] == 1

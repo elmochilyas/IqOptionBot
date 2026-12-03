@@ -75,7 +75,11 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(
         tmp_path, DispersionReferenceSpec(dataset_id=dev_id, objective="MAGNITUDE_ABS")
     )
     assert vol_man["execution_authority"] == "NONE"
-    assert vol_man["declared_benchmarks"] == ["har_vol_300s", "trailing_vol_300s", "historical_mean"]
+    assert vol_man["declared_benchmarks"] == [
+        "har_vol_300s",
+        "trailing_vol_300s",
+        "historical_mean",
+    ]
     assert abs_man["declared_benchmarks"] == ["vol_implied_abs_ret_300s", "historical_mean"]
     assert len(list_frozen_forward_models(tmp_path)) == 2
 
@@ -97,7 +101,9 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(
     assert fr_res["execution_authority"] == "NONE"
 
     # 4. Duplicate evaluation skips 100% of previously evaluated timestamps
-    dup_res = evaluate_dispersion_forward_incremental(tmp_path, vol_man["frozen_model_id"], fresh_id)
+    dup_res = evaluate_dispersion_forward_incremental(
+        tmp_path, vol_man["frozen_model_id"], fresh_id
+    )
     assert dup_res["newly_evaluated_count"] == 0
     assert dup_res["skipped_duplicate_count"] == fr_res["total_observations"]
     assert dup_res["total_observations"] == fr_res["total_observations"]
@@ -114,7 +120,9 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(
     assert json.loads(exported.read_text(encoding="utf-8"))["execution_authority"] == "NONE"
 
     # 6. MAGNITUDE_ABS fresh evaluation
-    abs_res = evaluate_dispersion_forward_incremental(tmp_path, abs_man["frozen_model_id"], fresh_id)
+    abs_res = evaluate_dispersion_forward_incremental(
+        tmp_path, abs_man["frozen_model_id"], fresh_id
+    )
     assert abs_res["newly_evaluated_count"] > 100
     assert set(abs_res["benchmark_comparisons"].keys()) == {
         "vol_implied_abs_ret_300s",
@@ -129,7 +137,9 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(
     )
     campaign = read_research_campaign(tmp_path)
     vol_dashboard = next(
-        ref for ref in campaign["references"] if ref["frozen_model_id"] == vol_man["frozen_model_id"]
+        ref
+        for ref in campaign["references"]
+        if ref["frozen_model_id"] == vol_man["frozen_model_id"]
     )
     assert vol_dashboard["available"] is True
     assert vol_dashboard["summary"]["total_observations"] == fr_res["total_observations"]
@@ -145,7 +155,9 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(
         Path(vol_man["bundle_dir"]), vol_man
     )
     assert eff_ts == new_cutoff
-    assert loaded_amend is not None and loaded_amend["amendment_sha256"] == amend["amendment_sha256"]
+    assert (
+        loaded_amend is not None and loaded_amend["amendment_sha256"] == amend["amendment_sha256"]
+    )
 
     # Fresh 2026-12-03 data is now rejected by amended 2026-12-04 cutoff
     post_amend = evaluate_dispersion_forward_incremental(
@@ -155,7 +167,9 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(
     assert post_amend["excluded_before_cutoff_count"] > 0
 
     amend_path = Path(vol_man["bundle_dir"]) / "cutoff_amendment.json"
-    amend_path.write_text(amend_path.read_text(encoding="utf-8").replace("2026", "2027"), encoding="utf-8")
+    amend_path.write_text(
+        amend_path.read_text(encoding="utf-8").replace("2026", "2027"), encoding="utf-8"
+    )
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         resolve_effective_prospective_cutoff(Path(vol_man["bundle_dir"]), vol_man)
     amend_path.unlink()

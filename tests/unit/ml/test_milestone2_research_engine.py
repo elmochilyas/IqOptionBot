@@ -73,7 +73,7 @@ def _make_synthetic_candles(start_ts: int, count: int) -> list[Candle]:
 
 def test_hypothesis_registry_and_plan_builder() -> None:
     categories = {h.category for h in HYPOTHESIS_REGISTRY}
-    assert categories == {"A", "B", "C", "D", "E", "F"}
+    assert categories == {"A", "B", "C", "D", "E", "F", "G"}
 
     plan = build_experiment_plan_for_hypothesis(
         "HYP_A_MOMENTUM_REVERSAL", horizon_bars=5, max_trials=3, seed=42
@@ -376,7 +376,7 @@ def test_laboratory_panel_4_stage_hypothesis_workflow(tmp_path: Path, tk_root: t
     panel = ModelLaboratoryPanel(dash, nb)  # type: ignore[arg-type]
     tab_titles = [panel.sub_notebook.tab(i, "text") for i in range(panel.sub_notebook.index("end"))]
     assert tab_titles[:4] == [
-        "Research Setup",
+        "Research Datasets",
         "Experiment Runner",
         "Results & Comparison",
         "Candidate Review",

@@ -206,9 +206,7 @@ def _instrument_microstructure_stats(df: pd.DataFrame) -> dict[str, Any]:
     zero_ret_count = int(np.sum(np.abs(rets) <= 1e-12))
     nz_rets = rets[np.abs(rets) > 1e-12]
     rev_rate = (
-        float(np.mean(np.sign(nz_rets[1:]) != np.sign(nz_rets[:-1])))
-        if len(nz_rets) > 1
-        else None
+        float(np.mean(np.sign(nz_rets[1:]) != np.sign(nz_rets[:-1]))) if len(nz_rets) > 1 else None
     )
     return {
         "row_count": len(df),
@@ -268,7 +266,9 @@ def audit_synchronized_live_campaign(campaign_dir: Path) -> dict[str, Any]:
         step_1s = np.abs(at_diffs - 1.0) <= 0.1
         corr_1s = (
             float(np.corrcoef(r1[step_1s], r2[step_1s])[0, 1])
-            if int(np.sum(step_1s)) > 2 and np.std(r1[step_1s]) > 1e-15 and np.std(r2[step_1s]) > 1e-15
+            if int(np.sum(step_1s)) > 2
+            and np.std(r1[step_1s]) > 1e-15
+            and np.std(r2[step_1s]) > 1e-15
             else None
         )
         sync_rel = {

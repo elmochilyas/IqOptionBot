@@ -538,7 +538,9 @@ def _evaluate_classification_objective(
                     | (probs <= (1.0 - config.confidence_threshold))
                 )
             )
-            fold_is_degen = bool(cal_degen_reason is not None or uniq_p <= 1 or (p_max - p_min) <= 1e-6)
+            fold_is_degen = bool(
+                cal_degen_reason is not None or uniq_p <= 1 or (p_max - p_min) <= 1e-6
+            )
             fold_cal_diags.append({
                 "fold": fold_i,
                 "fit_count": int(fit_end),
@@ -549,7 +551,8 @@ def _evaluate_classification_objective(
                 "max_prob": p_max,
                 "accepted_signals": fold_acc,
                 "is_degenerate": fold_is_degen,
-                "degeneracy_reason": cal_degen_reason or ("CONSTANT_PROBABILITY" if uniq_p <= 1 else None),
+                "degeneracy_reason": cal_degen_reason
+                or ("CONSTANT_PROBABILITY" if uniq_p <= 1 else None),
             })
 
             base_m = MajorityClassModel().fit(X_fit, y_fit, feature_names=names)
@@ -775,7 +778,10 @@ def _evaluate_regression_objective(
             "max_iter": 100,
             "random_state": config.seed,
         },
-        "har_vol_300s": {"type": "LinearRegression(rv_60s, rv_300s, rv_900s)", "intraday_approx": True},
+        "har_vol_300s": {
+            "type": "LinearRegression(rv_60s, rv_300s, rv_900s)",
+            "intraday_approx": True,
+        },
         "ewma_vol_300s": {"lambda": 0.94},
         "ewma_abs_ret_300s": {"alpha": 0.15, "window_steps": 12},
         "rolling_mean_abs_ret_300s": {"window_steps": 12},
@@ -813,7 +819,9 @@ def _evaluate_regression_objective(
             elif mf == "har_vol_300s":
                 har_feat = benchmarks["har_features"]
                 har_reg = LinearRegression().fit(har_feat[:tr_end], y_tr)
-                preds = np.maximum(0.0, np.asarray(har_reg.predict(har_feat[val_start:val_end]), dtype=np.float64))
+                preds = np.maximum(
+                    0.0, np.asarray(har_reg.predict(har_feat[val_start:val_end]), dtype=np.float64)
+                )
             elif mf in benchmarks:
                 preds = np.asarray(benchmarks[mf][val_start:val_end], dtype=np.float64)
             else:
@@ -909,8 +917,12 @@ def _evaluate_regression_objective(
         for b in bench_names:
             b_res = next(x for x in model_results if x["model_family"] == b)
             imp_vs_all[b] = {
-                "rmse_reduction_pct": (1.0 - r["rmse"] / b_res["rmse"]) * 100.0 if b_res["rmse"] > 0 else 0.0,
-                "mae_reduction_pct": (1.0 - r["mae"] / b_res["mae"]) * 100.0 if b_res["mae"] > 0 else 0.0,
+                "rmse_reduction_pct": (1.0 - r["rmse"] / b_res["rmse"]) * 100.0
+                if b_res["rmse"] > 0
+                else 0.0,
+                "mae_reduction_pct": (1.0 - r["mae"] / b_res["mae"]) * 100.0
+                if b_res["mae"] > 0
+                else 0.0,
                 "non_ov_rmse_reduction_pct": (
                     (1.0 - r["non_overlapping_rmse"] / b_res["non_overlapping_rmse"]) * 100.0
                     if b_res["non_overlapping_rmse"] > 0
@@ -1137,9 +1149,7 @@ def run_predictive_research_matrix_item(
         )
 
     if config.objective == ResearchObjective.DIRECTIONAL and config.horizon_seconds == 30:
-        X, y, ts, names, _ = _build_30s_s5_samples(
-            bundle, include_op_s5=config.include_op_s5
-        )
+        X, y, ts, names, _ = _build_30s_s5_samples(bundle, include_op_s5=config.include_op_s5)
         benchmarks: dict[str, np.ndarray] = {}
     else:
         X, y, ts, names, benchmarks = _build_m1_based_samples(bundle, config)

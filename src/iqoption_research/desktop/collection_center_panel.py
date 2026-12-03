@@ -2419,9 +2419,15 @@ class CollectionCenterPanel:
                         tot_p = sum(v.get("persisted_updates", 0) for v in sess.values())
                         self._apply_live_status({
                             "status": res["status"],
-                            "elapsed_seconds": dur_sec if res["status"] == "OBSERVATION_COMPLETE" else 0,
-                            "remaining_seconds": 0 if res["status"] == "OBSERVATION_COMPLETE" else dur_sec,
-                            "progress_pct": 100.0 if res["status"] == "OBSERVATION_COMPLETE" else float(self.progress_bar["value"]),
+                            "elapsed_seconds": dur_sec
+                            if res["status"] == "OBSERVATION_COMPLETE"
+                            else 0,
+                            "remaining_seconds": 0
+                            if res["status"] == "OBSERVATION_COMPLETE"
+                            else dur_sec,
+                            "progress_pct": 100.0
+                            if res["status"] == "OBSERVATION_COMPLETE"
+                            else float(self.progress_bar["value"]),
                             "total_updates": tot_rx,
                             "persisted_updates": tot_p,
                             "by_instrument": by_inst,

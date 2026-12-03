@@ -1140,7 +1140,9 @@ class _SyncStreamState:
     chunk_sha256s: dict[str, str] = field(default_factory=dict)
     updates_per_minute: dict[str, int] = field(default_factory=dict)
     prev_close_by_from: dict[int, float] = field(default_factory=dict)
-    recent_keys: set[tuple[int, int, float, float | None, float | None]] = field(default_factory=set)
+    recent_keys: set[tuple[int, int, float, float | None, float | None]] = field(
+        default_factory=set
+    )
     recent_key_order: list[tuple[int, int, float, float | None, float | None]] = field(
         default_factory=list
     )
@@ -1203,7 +1205,8 @@ async def observe_synchronized_live_candles(
     bounded_chunk_size = max(1, int(chunk_size))
     bounded_flush_interval = max(1.0, float(flush_interval_seconds))
     resolved_campaign_id = (
-        campaign_id or f"sync_eurusd_eurusd_op_{size}s_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
+        campaign_id
+        or f"sync_eurusd_eurusd_op_{size}s_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
     )
     campaign_dir: Path | None = None
     manifest_path: Path | None = None
@@ -1355,7 +1358,10 @@ async def observe_synchronized_live_candles(
             conn_state = "RECONNECTING"
             _emit_status("RECONNECTING")
 
-            if _is_non_recoverable_auth_or_policy_error(disconnect_exc) or reconnect_factory is None:
+            if (
+                _is_non_recoverable_auth_or_policy_error(disconnect_exc)
+                or reconnect_factory is None
+            ):
                 status = "OBSERVATION_FAILED"
                 error_msg = f"{type(disconnect_exc).__name__}: {disconnect_exc}"
                 outage_events.append({
@@ -1518,7 +1524,9 @@ async def observe_synchronized_live_candles(
             has_orig_ask = ask_val is not None
             genuine_ba = _has_genuine_bid_ask(raw)
             cur_conn = str(
-                getattr(ws, "connection_state", "AUTHENTICATED" if ws.is_authenticated else "UNKNOWN")
+                getattr(
+                    ws, "connection_state", "AUTHENTICATED" if ws.is_authenticated else "UNKNOWN"
+                )
             )
             st.last_received_utc = arrival_utc
             st.total_updates += 1
@@ -1580,7 +1588,9 @@ async def observe_synchronized_live_candles(
         for cleanup_fn in owned_cleanups:
             with contextlib.suppress(Exception):
                 await cleanup_fn()
-        if status == "OBSERVATION_COMPLETE" and all(st.total_updates == 0 for st in states.values()):
+        if status == "OBSERVATION_COMPLETE" and all(
+            st.total_updates == 0 for st in states.values()
+        ):
             status = "EMPTY_OBSERVATION"
         with contextlib.suppress(Exception):
             _flush_all(status)

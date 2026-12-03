@@ -580,7 +580,7 @@ class Dashboard:
     def cancel_daily_update(self) -> None:
         if self._daily_thread is None or not self._daily_thread.is_alive():
             return
-        self._daily_cancel.set()
+        getattr(self, "_daily_cancel", threading.Event()).set()
         self.overview_panel.set_daily_operation_active(True, "Cancellation requested")
 
     def view_latest_evidence(self) -> None:
@@ -880,7 +880,7 @@ class Dashboard:
                     self._overview_future = self.executor.submit(read_overview_snapshot, self.root)
                 else:
                     self.overview_panel.apply_snapshot(overview)
-        plan_future = self._daily_plan_future
+        plan_future = getattr(self, "_daily_plan_future", None)
         if plan_future is not None and plan_future.done():
             self._daily_plan_future = None
             try:

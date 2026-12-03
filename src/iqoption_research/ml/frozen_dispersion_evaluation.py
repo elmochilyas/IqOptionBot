@@ -157,9 +157,13 @@ def freeze_dispersion_reference(
     """Fit and cryptographically freeze one exploratory dispersion reference bundle."""
     obj_str = spec.objective.strip().upper()
     if obj_str not in DISPERSION_OBJECTIVES:
-        raise ValueError(f"Unsupported dispersion objective {spec.objective!r}; allowed={DISPERSION_OBJECTIVES}")
+        raise ValueError(
+            f"Unsupported dispersion objective {spec.objective!r}; allowed={DISPERSION_OBJECTIVES}"
+        )
     if spec.horizon_seconds != 300:
-        raise ValueError(f"Milestone 8 frozen dispersion supports 300s horizon only, got {spec.horizon_seconds}")
+        raise ValueError(
+            f"Milestone 8 frozen dispersion supports 300s horizon only, got {spec.horizon_seconds}"
+        )
 
     bundle = load_s5_research_dataset(root, spec.dataset_id, purpose="DEVELOPMENT")
     cfg = MatrixExperimentConfig(
@@ -170,7 +174,9 @@ def freeze_dispersion_reference(
     )
     X, y, ts, names, benchmarks = _build_m1_based_samples(bundle, cfg)
     if len(y) < 100:
-        raise ValueError(f"Insufficient eligible samples ({len(y)}) in {spec.dataset_id} to freeze.")
+        raise ValueError(
+            f"Insufficient eligible samples ({len(y)}) in {spec.dataset_id} to freeze."
+        )
 
     decision_ts = ts + 60
     train_from_ts = int(decision_ts[0])
@@ -311,9 +317,7 @@ def evaluate_dispersion_forward_incremental(
     cum_pq = bundle_dir / "predictions" / "cumulative_predictions.parquet"
     existing_df = pd.read_parquet(cum_pq) if cum_pq.is_file() else pd.DataFrame()
     seen_ts = (
-        {int(t) for t in existing_df["decision_ts"].to_numpy()}
-        if not existing_df.empty
-        else set()
+        {int(t) for t in existing_df["decision_ts"].to_numpy()} if not existing_df.empty else set()
     )
 
     post_cutoff_mask = decision_ts > eval_cutoff_ts
@@ -533,14 +537,20 @@ def _build_cumulative_dispersion_summary(
         if len(y_true[sl]) > 0
     ]
 
-    sufficient = len(distinct_days) >= MIN_FRESH_EVAL_DAYS and len(non_ov_idx) >= MIN_FRESH_NON_OV_OBS
+    sufficient = (
+        len(distinct_days) >= MIN_FRESH_EVAL_DAYS and len(non_ov_idx) >= MIN_FRESH_NON_OV_OBS
+    )
     primary_bench = b_names[0]
     primary_ci = comp_map[primary_bench]["drmse_95ci"]
     primary_p = comp_map[primary_bench]["holm_p"]
     ci_pos = bool(primary_ci is not None and primary_ci[0] > 0.0)
     if not sufficient:
         status = "INSUFFICIENT_FRESH_DATA"
-    elif comp_map[primary_bench]["hgb_non_ov_rmse_reduction_pct"] > 0 and ci_pos and (primary_p or 1.0) <= 0.05:
+    elif (
+        comp_map[primary_bench]["hgb_non_ov_rmse_reduction_pct"] > 0
+        and ci_pos
+        and (primary_p or 1.0) <= 0.05
+    ):
         status = "VALIDATED_NON_DIRECTIONAL_INCREMENTAL_GAIN"
     else:
         status = "NO_INCREMENTAL_GAIN_OVER_BENCHMARK"

@@ -1412,7 +1412,7 @@ class DataLibraryPanel(ttk.Frame):
             return
         try:
             bundle = build_synchronized_multi_asset_dataset(
-                self.workspace_root,
+                self.root,
                 target_snap.manifest.snapshot_id,
                 list(aux_by_sym.values()),
                 purpose="DEVELOPMENT",

@@ -452,7 +452,7 @@ class ResearchDatasetManager:
             inst = InstrumentRegistry.get(entry.symbol)
         except Exception as exc:
             raise DatasetIntegrityError(
-                f"Catalog parquet source {s.source_id} unsupported instrument: "
+                f"Catalog parquet source {s.source_id} instrument mismatch: unsupported instrument; "
                 f"catalog symbol={entry.symbol}, active_id={entry.active_id}"
             ) from exc
         if inst.is_otc or entry.active_id != inst.active_id:

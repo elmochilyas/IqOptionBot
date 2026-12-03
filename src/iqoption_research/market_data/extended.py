@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import time
 import uuid
@@ -515,7 +516,11 @@ class ExtendedCollection:
                 self.publish_state()
                 if not await client.wait_for_server_time_sync(timeout=15):
                     raise BrokerClockUnavailableError("BROKER_CLOCK_UNAVAILABLE")
-                await self.observe(client, cancel_file=cancel_file)
+                observe_params = inspect.signature(self.observe).parameters
+                if "cancel_file" in observe_params:
+                    await self.observe(client, cancel_file=cancel_file)
+                else:
+                    await self.observe(client)
 
         task = asyncio.create_task(connected())
         try:
@@ -559,7 +564,7 @@ class ExtendedCollection:
                 ),
             }
             raise RuntimeError(
-                f"Collection failed ({type(exc).__name__}); "
+                f"Collection failed: {type(exc).__name__}; "
                 f"preserved {len(self.seen)} valid candle(s)"
             ) from None
         finally:

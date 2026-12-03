@@ -750,11 +750,15 @@ def test_end_to_end_options_product_snapshot_registration_and_failure_report(
         assert rep.snapshot_id.startswith(f"rds_{rep.symbol.lower()}_")
 
     # Failure visibility: pre-verification failure must NOT report gap_count=0
+    failure_root = tmp_path / "failure_case"
+    failure_root.mkdir()
+    failure_coord = HistoricalCollectionCoordinator(repo_root=failure_root)
+    failure_ma = MultiAssetBackfillCoordinator(failure_coord)
     bad_client = SimpleNamespace()
     bad_client.assert_read_only = lambda: None
     bad_client.get_candles = AsyncMock(side_effect=RuntimeError("simulated_broker_disconnect"))
     fail_res = asyncio.run(
-        ma.run_backfill(
+        failure_ma.run_backfill(
             symbols=["EURUSD_OP"],
             start_utc=PILOT_START_UTC,
             end_utc=PILOT_END_UTC,

@@ -866,8 +866,7 @@ def read_research_campaign(root: Path) -> dict[str, Any]:
                         daily_series.append({
                             "date": str(eval_date),
                             "rmse": float(
-                                ((daily_rows["y_true"] - daily_rows["pred_hgb"]) ** 2).mean()
-                                ** 0.5
+                                ((daily_rows["y_true"] - daily_rows["pred_hgb"]) ** 2).mean() ** 0.5
                             ),
                         })
                     last_date = str(day.max())

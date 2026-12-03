@@ -167,7 +167,7 @@ class ModelLaboratoryPanel:
 
         # Tab 1: Research Setup (Datasets & Hypothesis Contract)
         self.dataset_frame = ttk.Frame(self.sub_notebook, padding=10)
-        self.sub_notebook.add(self.dataset_frame, text="Research Setup")
+        self.sub_notebook.add(self.dataset_frame, text="Research Datasets")
         self._build_dataset_tab()
 
         # Tab 2: Experiment Runner
@@ -1066,18 +1066,18 @@ class ModelLaboratoryPanel:
                 ]
                 for w in result.sufficiency.get("warnings", []):
                     lines.append(f"  [WARNING] {w}")
-                for row in result.rows:
+                for high_row in result.rows:
                     c_part = (
-                        f" | Arm C (AUC={row.arm_c.roc_auc:.4f}, Brier={row.arm_c.brier_score:.5f}, "
-                        f"Holm_p={row.holm_p_c_vs_a})"
-                        if row.arm_c is not None
+                        f" | Arm C (AUC={high_row.arm_c.roc_auc:.4f}, Brier={high_row.arm_c.brier_score:.5f}, "
+                        f"Holm_p={high_row.holm_p_c_vs_a})"
+                        if high_row.arm_c is not None
                         else ""
                     )
                     lines.append(
-                        f"  {row.model_family}: "
-                        f"Arm A (AUC={row.arm_a.roc_auc:.4f}, Brier={row.arm_a.brier_score:.5f}) | "
-                        f"Arm B (AUC={row.arm_b.roc_auc:.4f}, Brier={row.arm_b.brier_score:.5f}, "
-                        f"Holm_p={row.holm_p_b_vs_a}){c_part}"
+                        f"  {high_row.model_family}: "
+                        f"Arm A (AUC={high_row.arm_a.roc_auc:.4f}, Brier={high_row.arm_a.brier_score:.5f}) | "
+                        f"Arm B (AUC={high_row.arm_b.roc_auc:.4f}, Brier={high_row.arm_b.brier_score:.5f}, "
+                        f"Holm_p={high_row.holm_p_b_vs_a}){c_part}"
                     )
                 self._append_log(self.train_log_text, "\n".join(lines) + "\n")
                 messagebox.showinfo("High-Resolution Arm A/B/C Complete", "\n".join(lines[1:]))
@@ -1099,7 +1099,10 @@ class ModelLaboratoryPanel:
                     text=f"Matrix Complete: {result['comparison_id']} | {result['outcome_tier']}"
                 )
                 summary_txt = _format_m6_matrix_summary(result)
-                self._append_log(self.train_log_text, "\n>>> Milestone 6/7 Matrix Complete!\n" + summary_txt + "\n")
+                self._append_log(
+                    self.train_log_text,
+                    "\n>>> Milestone 6/7 Matrix Complete!\n" + summary_txt + "\n",
+                )
                 messagebox.showinfo("Milestone 6/7 Matrix Complete", summary_txt)
 
         except Exception as exc:  # noqa: BLE001

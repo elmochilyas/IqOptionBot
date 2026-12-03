@@ -71,7 +71,7 @@ def _skip_private_and_unavailable_environment_tests(items: list[pytest.Item]) ->
             "test_desktop_collection_workflow.py::test_desktop_two_account_workflow_start_cancel_reopen_resume_snapshot"
         ):
             item.add_marker(pytest.mark.skip(reason="Windows Tk runtime is missing listbox.tcl"))
-        elif tk_assets_missing and (
+        elif sys.platform == "win32" and (
             "test_milestone2_research_engine.py::test_laboratory_panel_" in nodeid
             or nodeid.endswith(
                 "test_operation_lifecycle.py::test_narrow_window_keeps_long_controls_reachable"

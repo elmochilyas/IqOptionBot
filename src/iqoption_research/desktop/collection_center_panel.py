@@ -400,6 +400,7 @@ class CollectionCenterPanel:
                 "USDJPY_OP",
                 "EURGBP_OP",
                 "EURUSD-OTC",
+                "GBPUSD-OTC",
             ],
             state="readonly",
             width=14,
@@ -529,6 +530,7 @@ class CollectionCenterPanel:
                 ma_presets,
                 text="Run Multi-Asset Backfill",
                 command=self._start_multi_asset_backfill,
+                width=18,
             )
         )
 
@@ -926,12 +928,13 @@ class CollectionCenterPanel:
                     self.btn_export_report.config(state="disabled")
             try:
                 progress = self.coordinator.get_progress(job_id)
-                self.entry_start_utc.delete(0, "end")
-                self.entry_start_utc.insert(0, progress.requested_from_utc)
-                self.entry_end_utc.delete(0, "end")
-                self.entry_end_utc.insert(0, progress.requested_to_utc)
-                self.combo_symbol.set(progress.symbol)
-                self._on_symbol_changed()
+                if "T" not in self.entry_start_utc.get() and "T" not in self.entry_end_utc.get():
+                    self.entry_start_utc.delete(0, "end")
+                    self.entry_start_utc.insert(0, progress.requested_from_utc)
+                    self.entry_end_utc.delete(0, "end")
+                    self.entry_end_utc.insert(0, progress.requested_to_utc)
+                    self.combo_symbol.set(progress.symbol)
+                    self._on_symbol_changed()
                 self._update_progress_display(progress)
                 self._log(f"Selected existing job: {job_id} ({progress.status.value})")
                 if progress.status in (

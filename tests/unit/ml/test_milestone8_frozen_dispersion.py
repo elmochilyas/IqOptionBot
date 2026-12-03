@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from iqoption_research.desktop.laboratory_panel import ModelLaboratoryPanel
+from iqoption_research.desktop.overview_panel import OverviewPanel
 from iqoption_research.market_data.catalog import DatasetCatalog
 from iqoption_research.ml.forward_evaluation import (
     export_forward_evidence,
@@ -27,6 +28,7 @@ from iqoption_research.ml.frozen_dispersion_evaluation import (
     resolve_effective_prospective_cutoff,
 )
 from iqoption_research.ml.prediction_evidence import load_trial_predictions_parquet
+from iqoption_research.research.daily_research import read_research_campaign
 from iqoption_research.research.dataset_manager import ResearchDatasetManager
 from iqoption_research.research.high_res_dataset import prepare_s5_research_dataset
 from tests.unit.ml.test_milestone6_predictive_research import (
@@ -60,7 +62,9 @@ def _build_dev_and_fresh_datasets(tmp_path: Path) -> tuple[str, str]:
     return dev_bundle.manifest.dataset_id, fr_bundle.manifest.dataset_id
 
 
-def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(tmp_path: Path) -> None:
+def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     dev_id, fresh_id = _build_dev_and_fresh_datasets(tmp_path)
 
     # 1. Freeze VOLATILITY 300s & MAGNITUDE_ABS 300s
@@ -116,6 +120,22 @@ def test_frozen_dispersion_freeze_tamper_dedup_and_benchmarks(tmp_path: Path) ->
         "vol_implied_abs_ret_300s",
         "historical_mean",
     }
+    monkeypatch.setattr(
+        "iqoption_research.research.daily_research.FROZEN_REFERENCES",
+        (
+            (vol_man["frozen_model_id"], "VOLATILITY"),
+            (abs_man["frozen_model_id"], "MAGNITUDE_ABS"),
+        ),
+    )
+    campaign = read_research_campaign(tmp_path)
+    vol_dashboard = next(
+        ref for ref in campaign["references"] if ref["frozen_model_id"] == vol_man["frozen_model_id"]
+    )
+    assert vol_dashboard["available"] is True
+    assert vol_dashboard["summary"]["total_observations"] == fr_res["total_observations"]
+    dashboard_text = OverviewPanel._format_research_campaign(campaign, {})
+    assert "vs har_vol_300s" in dashboard_text
+    assert "non-overlap R²=" in dashboard_text
 
     # 7. Cutoff amendment + tamper detection on cutoff_amendment.json and artifact.joblib
     new_cutoff = int(datetime(2026, 12, 11, 0, 0, tzinfo=UTC).timestamp())
@@ -178,6 +198,21 @@ def test_desktop_forward_dispersion_controls_wired(tmp_path: Path) -> None:
         # Explicit select_id (e.g. after Prepare S5 Dataset) selects the new dataset
         lab._refresh_s5_dataset_selectors(select_id=fresh_id)
         assert lab.fwd_disp_eval_combo.get() == fresh_id
+
+        callbacks: list[str] = []
+        overview = OverviewPanel(
+            root,
+            on_preview_daily=lambda: callbacks.append("preview"),
+            on_run_daily=lambda: callbacks.append("run"),
+            on_cancel_daily=lambda: callbacks.append("cancel"),
+            on_view_evidence=lambda: callbacks.append("view"),
+            on_export_evidence=lambda: callbacks.append("export"),
+        )
+        overview.pack(fill="both", expand=True)
+        for button in overview.btn_run_daily.master.winfo_children():
+            button.state(["!disabled"])
+            button.invoke()
+        assert callbacks == ["preview", "run", "cancel", "view", "export"]
         assert lab.fwd_disp_dev_combo.get() == fresh_id
     finally:
         executor.shutdown(wait=False)

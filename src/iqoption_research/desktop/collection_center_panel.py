@@ -494,7 +494,7 @@ class CollectionCenterPanel:
         ma_frame = _ResponsiveControlRow(ma_container)
         ma_frame.pack(fill="x")
         self.multi_asset_vars: dict[str, tk.BooleanVar] = {}
-        for sym in ("EURUSD", "EURUSD_OP", "GBPUSD_OP", "USDJPY_OP", "EURGBP_OP"):
+        for sym in ("EURUSD", "EURUSD_OP", "GBPUSD_OP", "USDJPY_OP", "EURGBP_OP", "GBPUSD-OTC"):
             var = tk.BooleanVar(value=(sym != "EURUSD"))
             self.multi_asset_vars[sym] = var
             ma_frame.add(ttk.Checkbutton(ma_frame, text=sym, variable=var))
@@ -926,6 +926,12 @@ class CollectionCenterPanel:
                     self.btn_export_report.config(state="disabled")
             try:
                 progress = self.coordinator.get_progress(job_id)
+                self.entry_start_utc.delete(0, "end")
+                self.entry_start_utc.insert(0, progress.requested_from_utc)
+                self.entry_end_utc.delete(0, "end")
+                self.entry_end_utc.insert(0, progress.requested_to_utc)
+                self.combo_symbol.set(progress.symbol)
+                self._on_symbol_changed()
                 self._update_progress_display(progress)
                 self._log(f"Selected existing job: {job_id} ({progress.status.value})")
                 if progress.status in (

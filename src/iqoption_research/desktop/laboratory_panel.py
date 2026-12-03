@@ -172,7 +172,7 @@ class ModelLaboratoryPanel:
 
         # Tab 2: Experiment Runner
         self.train_frame = ttk.Frame(self.sub_notebook, padding=10)
-        self.sub_notebook.add(self.train_frame, text="Experiment Runner")
+        self.sub_notebook.add(self.train_frame, text="Model Training")
         self._build_train_tab()
 
         # Tab 3: Results & Comparison
@@ -182,7 +182,7 @@ class ModelLaboratoryPanel:
 
         # Tab 4: Candidate Review
         self.candidate_review_frame = ttk.Frame(self.sub_notebook, padding=10)
-        self.sub_notebook.add(self.candidate_review_frame, text="Candidate Review")
+        self.sub_notebook.add(self.candidate_review_frame, text="Candidate Models & Evaluation")
         self._build_candidate_review_tab()
 
         # Tab 5: Forward Evaluation (Frozen R1 -> Fresh R2)

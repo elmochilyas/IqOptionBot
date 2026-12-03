@@ -145,6 +145,8 @@ def gap_aware_development_eligible(report: Mapping[str, Any] | None) -> bool:
         confirmed_gaps += len(gap.get("confirmed_source_gaps") or [])
     if confirmed_gaps + sunday_reopen_gaps <= 0:
         return False
+    if classification == COVERAGE_CLASSIFIED_UNEXPLAINED and sunday_reopen_gaps == 0:
+        return False
     return int(report.get("unique_verified_candles") or 0) >= GAP_AWARE_MIN_VERIFIED_CANDLES
 
 

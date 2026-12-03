@@ -564,7 +564,7 @@ class ExtendedCollection:
                 ),
             }
             raise RuntimeError(
-                f"Collection failed: {type(exc).__name__}; "
+                f"Collection failed ({type(exc).__name__}); "
                 f"preserved {len(self.seen)} valid candle(s)"
             ) from None
         finally:

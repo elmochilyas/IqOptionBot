@@ -9,7 +9,7 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any
 
-from iqoption_research.desktop.theme import SPACING
+from iqoption_research.desktop.theme import COLORS, FONT_SMALL, SPACING
 from iqoption_research.desktop.widgets import (
     CardFrame,
     EmptyState,
@@ -21,6 +21,10 @@ from iqoption_research.desktop.widgets import (
 )
 from iqoption_research.market_data.collection_engine import HistoricalCollectionCoordinator
 from iqoption_research.market_data.extended_store import library as load_observation_library
+from iqoption_research.research.daily_research import (
+    build_daily_research_plan,
+    read_research_campaign,
+)
 from iqoption_research.research.dataset_manager import ResearchDatasetManager
 from iqoption_research.research.reservations import (
     ReservationError,
@@ -32,7 +36,7 @@ from iqoption_research.research.reservations import (
 
 def read_overview_snapshot(root: Path) -> dict[str, Any]:
     """Read real local metadata for Overview without touching R3 outcomes or broker."""
-    snapshots = ResearchDatasetManager(root).list_snapshots()
+    snapshots = ResearchDatasetManager(root).list_snapshots(exclude_confirmatory=True)
     hist_jobs = HistoricalCollectionCoordinator(root).list_jobs()
     obs_sessions = load_observation_library(root)
 
@@ -145,6 +149,8 @@ def read_overview_snapshot(root: Path) -> dict[str, Any]:
         "r2_latest": r2_latest,
         "r3_meta": r3_meta,
         "eval_summary": eval_summary,
+        "daily_research_plan": build_daily_research_plan(root),
+        "research_campaign": read_research_campaign(root),
         "operations": operations[:12],
     }
 
@@ -157,10 +163,17 @@ class OverviewPanel(ttk.Frame):
         parent: tk.Misc,
         *,
         on_navigate: Callable[[str], None] | None = None,
+        on_preview_daily: Callable[[], None] | None = None,
+        on_run_daily: Callable[[], None] | None = None,
+        on_cancel_daily: Callable[[], None] | None = None,
+        on_view_evidence: Callable[[], None] | None = None,
+        on_export_evidence: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, style="TFrame", padding=SPACING["m"])
         self._on_navigate = on_navigate
         self._operations: list[tuple[str, str, str, str]] = []
+        self._daily_operation_active = False
+        self._daily_operation_status: str | None = None
 
         SectionHeader(
             self,
@@ -222,6 +235,53 @@ class OverviewPanel(ttk.Frame):
             style="SurfaceSecondary.TLabel",
             wraplength=580,
         ).pack(anchor="w", pady=(0, SPACING["s"]))
+
+        campaign_detail = ttk.Frame(cb, style="Surface.TFrame")
+        campaign_detail.pack(fill="x", pady=(0, SPACING["xs"]))
+        self._research_campaign = tk.Text(
+            campaign_detail,
+            height=5,
+            wrap="word",
+            font=FONT_SMALL,
+            relief="flat",
+            borderwidth=0,
+            padx=4,
+            pady=4,
+            background=COLORS["surface"],
+            foreground=COLORS["text_secondary"],
+            insertbackground=COLORS["text"],
+        )
+        campaign_scroll = ttk.Scrollbar(
+            campaign_detail, orient="vertical", command=self._research_campaign.yview
+        )
+        self._research_campaign.configure(yscrollcommand=campaign_scroll.set, state="disabled")
+        self._research_campaign.pack(side="left", fill="x", expand=True)
+        campaign_scroll.pack(side="right", fill="y")
+        self._research_campaign.configure(state="normal")
+        self._research_campaign.insert("1.0", "Research campaign evidence: N/A")
+        self._research_campaign.configure(state="disabled")
+
+        daily_actions = ttk.Frame(cb, style="Surface.TFrame")
+        daily_actions.pack(fill="x", pady=(0, SPACING["xs"]))
+        for label, callback, style_name in (
+            ("Preview Daily Update", on_preview_daily, "TButton"),
+            ("Run Daily Research Update", on_run_daily, "Primary.TButton"),
+            ("Cancel", on_cancel_daily, "TButton"),
+            ("View Latest Evidence", on_view_evidence, "TButton"),
+            ("Export Evidence", on_export_evidence, "TButton"),
+        ):
+            button = ttk.Button(
+                daily_actions,
+                text=label,
+                command=callback or (lambda: None),
+                style=style_name,
+            )
+            button.pack(side="left", padx=(0, SPACING["xs"]))
+            if label == "Run Daily Research Update":
+                self.btn_run_daily = button
+            elif label == "Cancel":
+                self.btn_cancel_daily = button
+        self.btn_cancel_daily.state(["disabled"])
 
         stats_row = ttk.Frame(cb, style="Surface.TFrame")
         stats_row.pack(fill="x", pady=(0, SPACING["s"]))
@@ -384,6 +444,13 @@ class OverviewPanel(ttk.Frame):
             self._r3_detail_lbl.configure(text=str(snap["r3_meta"]))
         if snap.get("eval_summary"):
             self._eval_detail_lbl.configure(text=str(snap["eval_summary"]))
+        campaign = snap.get("research_campaign") or {}
+        plan = snap.get("daily_research_plan") or {}
+        self._research_campaign.configure(state="normal")
+        self._research_campaign.delete("1.0", "end")
+        self._research_campaign.insert("1.0", self._format_research_campaign(campaign, plan))
+        self._research_campaign.configure(state="disabled")
+        self._research_campaign.yview_moveto(0)
 
         ops = snap.get("operations") or []
         if ops:
@@ -392,6 +459,89 @@ class OverviewPanel(ttk.Frame):
             self.ops_tree.delete(*self.ops_tree.get_children())
             for item in ops:
                 self.ops_tree.insert("", "end", values=item)
+
+    @staticmethod
+    def _format_research_campaign(campaign: dict[str, Any], plan: dict[str, Any]) -> str:
+        def display(value: Any) -> str:
+            return "N/A" if value is None else str(value)
+
+        coverage = plan.get("coverage", [])
+        latest_boundary = max(
+            (
+                str(item["latest_verified_boundary_utc"])
+                for item in coverage
+                if item.get("latest_verified_boundary_utc")
+            ),
+            default="N/A",
+        )
+        latest_run = campaign.get("latest_daily_run") or {}
+        lines = [
+            f"Verdict: {display(campaign.get('verdict'))} · Execution authority: "
+            f"{display(campaign.get('execution_authority'))}",
+            f"Latest verified market-data boundary: {latest_boundary} · Latest daily update: "
+            f"{display(latest_run.get('updated_at_utc'))} "
+            f"({display(latest_run.get('status'))})",
+        ]
+        for reference in campaign.get("references", []):
+            model_id = reference.get("frozen_model_id", "N/A")
+            objective = reference.get("objective", "N/A")
+            if not reference.get("available"):
+                lines.append(
+                    f"{objective}: {model_id} · Freeze "
+                    f"{display(reference.get('actual_freeze_utc'))} · Cutoff "
+                    f"{display(reference.get('effective_prospective_cutoff_utc'))} · Metrics: N/A"
+                )
+                continue
+            summary = reference.get("summary", {})
+            hgb = summary.get("hgb_metrics", {})
+            comparisons = summary.get("benchmark_comparisons", {})
+            daily = reference.get("daily_metrics") or {}
+            days = int(summary.get("distinct_eval_days", 0))
+            non_overlapping = int(summary.get("non_overlapping_observations", 0))
+            lines.extend((
+                f"{objective}: {model_id} · Freeze "
+                f"{display(reference.get('actual_freeze_utc'))} · "
+                f"Cutoff {display(reference.get('effective_prospective_cutoff_utc'))}",
+                f"  Latest day: {display(daily.get('date'))} n={display(daily.get('count'))} "
+                f"RMSE={display(daily.get('rmse'))} MAE={display(daily.get('mae'))} "
+                f"R²={display(daily.get('r2'))}",
+                f"  Cumulative: dates {days}/10 · non-overlap {non_overlapping}/1,000 · "
+                f"RMSE={display(hgb.get('rmse'))} MAE={display(hgb.get('mae'))} "
+                f"R²={display(hgb.get('r2'))} "
+                f"non-overlap R²={display(hgb.get('non_overlapping_r2'))}",
+                f"  Cumulative status: {display(summary.get('status'))}",
+            ))
+            for benchmark, comparison in comparisons.items():
+                lines.append(
+                    f"  vs {benchmark}: improvement="
+                    f"{display(comparison.get('hgb_non_ov_rmse_reduction_pct'))}% · "
+                    f"95% CI={display(comparison.get('drmse_95ci'))} · "
+                    f"adjusted p={display(comparison.get('holm_p'))}"
+                )
+        lines.append(
+            "Minimum counts track sufficiency only; they do not establish statistical significance."
+        )
+        return "\n".join(lines)
+
+    def set_daily_operation_active(self, active: bool, status: str | None = None) -> None:
+        self._daily_operation_active = active
+        if status:
+            self._daily_operation_status = status
+        self.btn_run_daily.state(["disabled"] if active else ["!disabled"])
+        self.btn_cancel_daily.state(["!disabled"] if active else ["disabled"])
+        if status:
+            tone = (
+                "warning"
+                if active
+                else "error"
+                if status in {"FAILED", "CANCELLED"}
+                else "success"
+            )
+            self.kpi_collection.set(
+                value=status,
+                note="Active daily research operation" if active else "Latest daily research status",
+                tone=tone,
+            )
 
     def update_state(self, state: dict[str, Any]) -> None:
         """Update live account, connection, and active process cards."""
@@ -420,13 +570,25 @@ class OverviewPanel(ttk.Frame):
         if "active_job" in state:
             job = state["active_job"]
             job_state = str(state.get("active_job_state", "Idle"))
-            if job in (None, "None", "idle"):
-                self.kpi_collection.set(value="Idle", note="No active collection", tone="neutral")
-                self._health_collector.set("Ready (Offline)", state="neutral")
-            else:
+            if self._daily_operation_active:
+                status = self._daily_operation_status or "Running"
+                self.kpi_collection.set(
+                    value=status, note="Active daily research operation", tone="warning"
+                )
+            elif job not in (None, "None", "idle"):
                 tone = "success" if job_state == "CONNECTED" else "info"
                 self.kpi_collection.set(value=job_state, note=f"Active: {job}", tone=tone)
                 self._health_collector.set(job_state, state=tone)
+            elif self._daily_operation_status:
+                status = self._daily_operation_status
+                tone = "error" if status in {"FAILED", "CANCELLED"} else "success"
+                self.kpi_collection.set(
+                    value=status, note="Latest daily research status", tone=tone
+                )
+                self._health_collector.set("Ready (Offline)", state="neutral")
+            else:
+                self.kpi_collection.set(value="Idle", note="No active collection", tone="neutral")
+                self._health_collector.set("Ready (Offline)", state="neutral")
 
     def add_operation(self, utc_time: str, subsystem: str, action: str, status: str) -> None:
         if not self._operations:

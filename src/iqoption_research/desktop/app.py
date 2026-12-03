@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import threading
 import tkinter as tk
+import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,6 +39,12 @@ from iqoption_research.desktop.windows import DashboardMutex
 from iqoption_research.desktop.workstation import WorkstationPanels
 from iqoption_research.desktop_observation.journal import SidecarJournal
 from iqoption_research.desktop_observation.service import DesktopObservationService
+from iqoption_research.ml.forward_evaluation import export_forward_evidence
+from iqoption_research.research.daily_research import (
+    FROZEN_REFERENCES,
+    build_daily_research_plan,
+    run_daily_research_update,
+)
 from iqoption_research.research.prospective_eval import UnverifiedOutcomeProvenanceError
 from iqoption_research.research.prospective_pilot import (
     PilotStudySpecification,
@@ -49,6 +58,12 @@ class Dashboard:
         self.process = SessionProcess(root)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="offline-audit")
         self.pending: Future[dict[str, Any]] | None = None
+        self._overview_refresh_pending = False
+        self._daily_plan_future: Future[dict[str, Any]] | None = None
+        self._daily_plan: dict[str, Any] | None = None
+        self._daily_preview_requested = False
+        self._daily_cancel = threading.Event()
+        self._daily_thread: threading.Thread | None = None
         # Queue the authoritative offline audit before any panel queues its own
         # executor work, so startup evidence is not blocked behind tab scans.
         self.refresh()
@@ -177,7 +192,15 @@ class Dashboard:
         self.workspace_host.pack(fill="both", expand=True)
 
         # 1. Overview
-        self.overview_panel = OverviewPanel(self.workspace_host, on_navigate=self.navigate)
+        self.overview_panel = OverviewPanel(
+            self.workspace_host,
+            on_navigate=self.navigate,
+            on_preview_daily=self.preview_daily_update,
+            on_run_daily=self.start_daily_update,
+            on_cancel_daily=self.cancel_daily_update,
+            on_view_evidence=self.view_latest_evidence,
+            on_export_evidence=self.export_daily_evidence,
+        )
         self._workspaces["Overview"] = self.overview_panel
         self._overview_future: Future[dict[str, Any]] | None = None
 
@@ -344,8 +367,231 @@ class Dashboard:
         self.refresh_overview()
 
     def refresh_overview(self) -> None:
-        if getattr(self, "_overview_future", None) is None and not getattr(self, "closing", False):
+        if getattr(self, "closing", False):
+            return
+        if getattr(self, "_overview_future", None) is None:
             self._overview_future = self.executor.submit(read_overview_snapshot, self.root)
+        else:
+            self._overview_refresh_pending = True
+
+    def preview_daily_update(self) -> None:
+        if self._daily_thread is not None and self._daily_thread.is_alive():
+            return
+        if self._daily_plan_future is None:
+            self._daily_preview_requested = True
+            self._daily_plan_future = self.executor.submit(build_daily_research_plan, self.root)
+
+    @staticmethod
+    def _format_daily_plan(plan: dict[str, Any]) -> str:
+        lines = [
+            "Read-only preview; no broker connection has been opened.",
+            f"Interval: {plan.get('requested_start_utc')} → {plan.get('requested_end_utc')}",
+            f"Feature warmup: {plan.get('feature_warmup_seconds')}s from "
+            f"{plan.get('feature_warmup_start_utc')}",
+            f"Reservation: R2 {plan.get('reservation_start_utc')} → {plan.get('r2_end_utc')}; "
+            f"R3 protected from {plan.get('r3_protected_start_utc')}",
+        ]
+        for item in plan.get("coverage", []):
+            gaps = item.get("missing_intervals", [])
+            lines.append(
+                f"{item['symbol']} {item['timeframe_seconds']}s: "
+                f"latest verified={item.get('latest_verified_boundary_utc') or 'N/A'}, "
+                f"missing intervals={len(gaps)}, expected candles="
+                f"{item.get('expected_missing_candles', 0):,}"
+            )
+            for gap in gaps[:3]:
+                lines.append(f"  {gap['from_utc']} → {gap['to_utc']}")
+            if len(gaps) > 3:
+                lines.append(f"  … and {len(gaps) - 3} more interval(s)")
+        for job in plan.get("pending_jobs", []):
+            lines.append(
+                f"Existing job {job['job_id']}: {job['status']} "
+                f"({job['symbol']} {job['timeframe_seconds']}s)"
+            )
+        for ref in plan.get("frozen_references", []):
+            lines.append(
+                f"{ref['objective']} {ref['frozen_model_id']}: "
+                f"cutoff={ref.get('effective_prospective_cutoff_utc', 'N/A')}, "
+                f"last evaluated={ref.get('latest_successful_decision_utc', 'N/A')}"
+            )
+        if plan.get("errors"):
+            lines.extend(["", "Blocked:", *[f"• {error}" for error in plan["errors"]]])
+        elif plan.get("reservation_exhausted"):
+            lines.extend([
+                "",
+                "R2 is exhausted; an explicitly approved evaluation reservation is required.",
+            ])
+        elif not plan.get("acquisition_required"):
+            lines.extend(["", "No missing market-data intervals are planned."])
+        return "\n".join(lines)
+
+    def start_daily_update(self) -> None:
+        plan = self._daily_plan
+        if plan is None:
+            self.preview_daily_update()
+            messagebox.showinfo(
+                "Daily Research Preview",
+                "The read-only plan is being prepared. Review it, then choose Run Daily Research Update.",
+                parent=self.window,
+            )
+            return
+        if self._daily_thread is not None and self._daily_thread.is_alive():
+            messagebox.showwarning("Daily Research Update", "A daily operation is already active.")
+            return
+        if self.workstation.busy() or self.collection_center.operation_active:
+            messagebox.showwarning(
+                "Daily Research Update",
+                "Stop or finish the active collection/research operation before starting the daily run.",
+                parent=self.window,
+            )
+            return
+        try:
+            generated_at = datetime.fromisoformat(str(plan["generated_at_utc"]))
+            fresh_end = (int(datetime.now(UTC).timestamp()) // (24 * 60 * 60)) * (24 * 60 * 60)
+            plan_end = int(datetime.fromisoformat(str(plan["requested_end_utc"])).timestamp())
+        except (KeyError, TypeError, ValueError):
+            generated_at = datetime.min.replace(tzinfo=UTC)
+            fresh_end = 0
+            plan_end = -1
+        interval_changed = plan_end != fresh_end and not plan.get("reservation_exhausted")
+        if (datetime.now(UTC) - generated_at).total_seconds() > 300 or interval_changed:
+            self._daily_plan = None
+            self.preview_daily_update()
+            messagebox.showinfo(
+                "Daily Research Preview",
+                "Coverage or the completed-day boundary may have changed. Review the refreshed preview, then run.",
+                parent=self.window,
+            )
+            return
+        if not plan.get("can_run"):
+            messagebox.showerror(
+                "Daily Research Update",
+                self._format_daily_plan(plan),
+                parent=self.window,
+            )
+            return
+        account_id = self.workstation.selection.selected
+        if plan.get("acquisition_required") and not account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Select an authorized saved account before collecting missing intervals.",
+                parent=self.window,
+            )
+            return
+        if not messagebox.askyesno(
+            "Confirm Daily Research Update",
+            self._format_daily_plan(plan)
+            + "\n\nContinue with a read-only broker connection only after this confirmation? "
+            "No fitting, retraining, orders, or wallet changes will occur.",
+            parent=self.window,
+        ):
+            return
+        self._daily_cancel.clear()
+        self.overview_panel.set_daily_operation_active(True, "Starting")
+        self._daily_thread = threading.Thread(
+            target=self._run_daily_update_worker,
+            args=(account_id, bool(plan.get("acquisition_required"))),
+            name="daily-research-update",
+            daemon=True,
+        )
+        self._daily_thread.start()
+
+    def _run_daily_update_worker(self, account_id: str | None, acquisition_required: bool) -> None:
+        def _post_progress(stage: str, detail: str) -> None:
+            with contextlib.suppress(tk.TclError):
+                self.window.after(
+                    0,
+                    lambda: self.overview_panel.set_daily_operation_active(
+                        True, f"{stage}: {detail}"
+                    ),
+                )
+
+        async def _run() -> dict[str, Any]:
+            client = None
+            cleanup = None
+            if acquisition_required:
+                from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True,
+                    account_id=account_id,
+                    allow_options_product_research=True,
+                    allow_5s_research=True,
+                )
+            try:
+                return await run_daily_research_update(
+                    self.root,
+                    client=client,
+                    account_id=account_id,
+                    cancel_check=self._daily_cancel.is_set,
+                    progress=_post_progress,
+                )
+            finally:
+                if cleanup is not None:
+                    await cleanup()
+
+        try:
+            result = asyncio.run(_run())
+            status = str(result.get("status", "COMPLETED"))
+            detail = (
+                "No new eligible observations were available."
+                if status == "NO_NEW_OBSERVATIONS"
+                else f"Daily research update {status.lower()}."
+            )
+            self.window.after(0, lambda: self._finish_daily_update(status, detail))
+        except Exception as exc:  # noqa: BLE001 - report the worker's stage-specific failure
+            message = f"{type(exc).__name__}: {exc}"
+            with contextlib.suppress(tk.TclError):
+                self.window.after(0, lambda: self._finish_daily_update("FAILED", message))
+
+    def _finish_daily_update(self, status: str, message: str) -> None:
+        self._daily_thread = None
+        self.overview_panel.set_daily_operation_active(False, status)
+        self.refresh_overview()
+        if status in {"FAILED", "CANCELLED"}:
+            messagebox.showerror("Daily Research Update", message, parent=self.window)
+        else:
+            messagebox.showinfo("Daily Research Update", message, parent=self.window)
+
+    def cancel_daily_update(self) -> None:
+        if self._daily_thread is None or not self._daily_thread.is_alive():
+            return
+        self._daily_cancel.set()
+        self.overview_panel.set_daily_operation_active(True, "Cancellation requested")
+
+    def view_latest_evidence(self) -> None:
+        paths = [
+            self.root / "data" / "forward_models" / model_id / f"evidence_export_{model_id}.json"
+            for model_id, _ in FROZEN_REFERENCES
+        ]
+        existing = [path for path in paths if path.is_file()]
+        if not existing:
+            messagebox.showinfo(
+                "Latest Evidence",
+                "No frozen dispersion evidence export is available in this worktree.",
+                parent=self.window,
+            )
+            return
+        latest = max(existing, key=lambda path: path.stat().st_mtime)
+        webbrowser.open(latest.resolve().as_uri())
+
+    def export_daily_evidence(self) -> None:
+        try:
+            paths = [
+                export_forward_evidence(self.root, model_id) for model_id, _ in FROZEN_REFERENCES
+            ]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            messagebox.showerror(
+                "Evidence Export Failed",
+                f"{type(exc).__name__}: {exc}",
+                parent=self.window,
+            )
+            return
+        messagebox.showinfo(
+            "Evidence Exported",
+            "\n".join(str(path) for path in paths),
+            parent=self.window,
+        )
 
     def start(self) -> None:
         if hasattr(self, "workstation") and self.workstation.busy():
@@ -380,6 +626,7 @@ class Dashboard:
 
     def close(self) -> None:
         self.closing = True
+        self._daily_cancel.set()
         self.stop()
         exec_center = getattr(self, "execution_center", None)
         if exec_center is not None and hasattr(exec_center, "shutdown"):
@@ -594,8 +841,40 @@ class Dashboard:
         ov_fut = getattr(self, "_overview_future", None)
         if ov_fut is not None and ov_fut.done():
             self._overview_future = None
-            with contextlib.suppress(Exception):
-                self.overview_panel.apply_snapshot(ov_fut.result())
+            try:
+                overview = ov_fut.result()
+            except Exception as exc:  # noqa: BLE001 - surface snapshot failures without stale data
+                self.state.configure(text=f"Overview refresh failed: {type(exc).__name__}: {exc}")
+                if self._overview_refresh_pending and not self.closing:
+                    self._overview_refresh_pending = False
+                    self._overview_future = self.executor.submit(read_overview_snapshot, self.root)
+                else:
+                    self._overview_refresh_pending = False
+            else:
+                if self._overview_refresh_pending and not self.closing:
+                    self._overview_refresh_pending = False
+                    self._overview_future = self.executor.submit(read_overview_snapshot, self.root)
+                else:
+                    self.overview_panel.apply_snapshot(overview)
+        plan_future = self._daily_plan_future
+        if plan_future is not None and plan_future.done():
+            self._daily_plan_future = None
+            try:
+                self._daily_plan = plan_future.result()
+                if self._daily_preview_requested:
+                    messagebox.showinfo(
+                        "Daily Research Preview",
+                        self._format_daily_plan(self._daily_plan),
+                        parent=self.window,
+                    )
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                messagebox.showerror(
+                    "Daily Research Preview",
+                    f"{type(exc).__name__}: {exc}",
+                    parent=self.window,
+                )
+            finally:
+                self._daily_preview_requested = False
         if self.pending is not None and self.pending.done():
             try:
                 self.snapshot = self.pending.result()

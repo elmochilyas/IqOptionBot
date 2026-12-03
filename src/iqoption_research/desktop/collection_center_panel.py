@@ -321,6 +321,11 @@ class CollectionCenterPanel:
         )
         return True
 
+    @property
+    def operation_active(self) -> bool:
+        """Whether a collection-center worker currently owns its operation slot."""
+        return self._active_operation is not None
+
     def _begin_operation(self, operation: str, *, cancel_job_on_stop: bool = False) -> int | None:
         """Reserve the single operator slot and return its generation token.
 
@@ -832,7 +837,12 @@ class CollectionCenterPanel:
         """Refresh jobs and select the requested job ID in the combo."""
         self._refresh_jobs(select_job_id=job_id)
 
-    def _refresh_jobs(self, select_job_id: str | None = None) -> None:
+    def _refresh_jobs(
+        self,
+        select_job_id: str | None = None,
+        *,
+        select_first: bool = True,
+    ) -> None:
         with contextlib.suppress(Exception):
             jobs = self.coordinator.list_jobs()
             self._jobs_map.clear()
@@ -848,9 +858,11 @@ class CollectionCenterPanel:
                     if self._jobs_map.get(lbl) == target_id:
                         self.combo_jobs.current(idx)
                         return
-            if labels and not self.current_job_id:
+            if labels and not self.current_job_id and select_first:
                 self.combo_jobs.current(0)
                 self._on_job_selected()
+            elif not select_first:
+                self.combo_jobs.set("")
 
     def _apply_selected_job_configuration(self, job_id: str) -> None:
         """Mirror the selected job's own configuration into the input widgets.
@@ -901,7 +913,6 @@ class CollectionCenterPanel:
             try:
                 progress = self.coordinator.get_progress(job_id)
                 self._update_progress_display(progress)
-                self._apply_selected_job_configuration(job_id)
                 self._log(f"Selected existing job: {job_id} ({progress.status.value})")
                 if progress.status in (
                     CollectionStatus.CANCELLED,
@@ -922,12 +933,16 @@ class CollectionCenterPanel:
                 self._log(f"Failed loading job progress: {exc}")
 
     def _get_timeframe_seconds(self) -> int:
-        val = self.combo_timeframe.get()
-        if "300" in val:
-            return 300
-        if "900" in val:
-            return 900
-        return 60
+        value = self.combo_timeframe.get().strip().split(maxsplit=1)[0]
+        try:
+            timeframe_seconds = int(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Unsupported timeframe selection: {self.combo_timeframe.get()!r}"
+            ) from exc
+        if timeframe_seconds not in {5, 60, 300, 900}:
+            raise ValueError(f"Unsupported timeframe selection: {self.combo_timeframe.get()!r}")
+        return timeframe_seconds
 
     def _confirm_live_connection(self, job_id: str, account_id: str, *, resume: bool) -> bool:
         """Require explicit operator confirmation before opening the live read-only broker."""
@@ -982,7 +997,8 @@ class CollectionCenterPanel:
             messagebox.showerror("Planning Error", msg)
             self._log(f"Planning failed: {msg}")
             return
-        max_closed = datetime.now(UTC) - timedelta(seconds=tf)
+        now_ts = int(datetime.now(UTC).timestamp())
+        max_closed = datetime.fromtimestamp((now_ts // tf) * tf, UTC)
         if e_dt > max_closed:
             msg = (
                 "Future or incomplete candle range rejected: End UTC must be at or before "
@@ -1597,7 +1613,12 @@ class CollectionCenterPanel:
                             )
                     if res.report_path:
                         self._log(f"Batch report saved: {res.report_path}")
-                    self._refresh_jobs()
+                    self.current_job_id = None
+                    self.lbl_job_id.config(
+                        text=f"Multi-asset batch ({res.completed_count} verified)"
+                    )
+                    self.lbl_range_req.config(text=f"{start_iso[:10]} .. {end_iso[:10]}")
+                    self._refresh_jobs(select_first=False)
 
                 self._dispatch_to_ui(_done)
             except Exception as exc:  # noqa: BLE001

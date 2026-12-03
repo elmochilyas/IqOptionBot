@@ -2022,7 +2022,8 @@ class ModelLaboratoryPanel:
         self.fwd_model_combo = ttk.Combobox(e_row, state="readonly", width=36)
         self.fwd_model_combo.pack(side="left", padx=(0, 8))
         self.fwd_model_combo.bind("<<ComboboxSelected>>", self._on_fwd_model_selected)
-        ttk.Label(e_row, text="Eval Dataset (R2):").pack(side="left", padx=(0, 4))
+        self.fwd_eval_label = ttk.Label(e_row, text="Eval Dataset (R2):")
+        self.fwd_eval_label.pack(side="left", padx=(0, 4))
         self.fwd_eval_combo = ttk.Combobox(e_row, state="readonly", width=32)
         self.fwd_eval_combo.pack(side="left", padx=(0, 8))
         self.btn_eval_forward = ttk.Button(
@@ -2106,12 +2107,17 @@ class ModelLaboratoryPanel:
         m = self._fwd_models_by_id.get(fid)
         if not m:
             return
-        if m.get("bundle_type") == "DISPERSION_REGRESSION":
+        is_dispersion = m.get("bundle_type") == "DISPERSION_REGRESSION"
+        if is_dispersion:
+            self.fwd_eval_label.pack_forget()
+            self.fwd_eval_combo.pack_forget()
+        else:
+            self.fwd_eval_label.pack(side="left", padx=(0, 4), before=self.btn_eval_forward)
+            self.fwd_eval_combo.pack(side="left", padx=(0, 8), before=self.btn_eval_forward)
+        if is_dispersion:
             bdir = self.root / DEFAULT_FORWARD_MODELS_DIR / fid
             eff_ts, amendment = resolve_effective_prospective_cutoff(bdir, m)
-            eff_cutoff_str = datetime.fromtimestamp(eff_ts, UTC).strftime(
-                "%Y-%m-%d %H:%M:%S UTC"
-            )
+            eff_cutoff_str = datetime.fromtimestamp(eff_ts, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
             man_cutoff_str = datetime.fromtimestamp(int(m["eval_cutoff_ts"]), UTC).strftime(
                 "%Y-%m-%d %H:%M:%S UTC"
             )

@@ -650,7 +650,7 @@ class Dashboard:
 
     def close(self) -> None:
         self.closing = True
-        self._daily_cancel.set()
+        getattr(self, "_daily_cancel", threading.Event()).set()
         self.stop()
         exec_center = getattr(self, "execution_center", None)
         if exec_center is not None and hasattr(exec_center, "shutdown"):

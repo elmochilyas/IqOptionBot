@@ -40,9 +40,9 @@ def _skip_private_and_unavailable_environment_tests(items: list[pytest.Item]) ->
     private_state = root / "data" / "phase11" / "confirmation_state.json"
     missing_model = not private_model.is_dir()
     missing_state = not private_state.is_file()
-    tk_assets_missing = (
-        sys.platform == "win32"
-        and not (Path(sys.base_prefix) / "tcl" / "tk8.6" / "listbox.tcl").is_file()
+    tk_assets_missing = sys.platform == "win32" and (
+        not (Path(sys.base_prefix) / "tcl" / "tk8.6" / "listbox.tcl").is_file()
+        or not (Path(sys.base_prefix) / "tcl" / "tcl8.6" / "init.tcl").is_file()
     )
     model_nodes = (
         "test_shadow",
@@ -71,6 +71,13 @@ def _skip_private_and_unavailable_environment_tests(items: list[pytest.Item]) ->
             "test_desktop_collection_workflow.py::test_desktop_two_account_workflow_start_cancel_reopen_resume_snapshot"
         ):
             item.add_marker(pytest.mark.skip(reason="Windows Tk runtime is missing listbox.tcl"))
+        elif tk_assets_missing and (
+            "test_milestone2_research_engine.py::test_laboratory_panel_" in nodeid
+            or nodeid.endswith(
+                "test_operation_lifecycle.py::test_narrow_window_keeps_long_controls_reachable"
+            )
+        ):
+            item.add_marker(pytest.mark.skip(reason="Windows Tk runtime is incomplete"))
         elif missing_model and any(token in nodeid for token in model_nodes):
             item.add_marker(
                 pytest.mark.skip(reason="private operational model bundle is local-only")

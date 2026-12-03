@@ -251,6 +251,20 @@ class CollectionCenterPanel:
         """Thread-safe dispatch of a callback to the main Tkinter thread."""
         self._ui_queue.put(callback)
 
+    def _log_backfill_progress(self, symbol: str, progress: Any) -> None:
+        self._dispatch_to_ui(
+            lambda: self._log(
+                f"[{symbol}] pages={getattr(progress, 'pages_fetched', 0)} "
+                f"candles={getattr(progress, 'candles_collected', 0)}"
+            )
+        )
+
+    def _log_probe_progress(self, symbol: int, timeframe: int, message: str) -> None:
+        self._dispatch_to_ui(lambda: self._log(f"  [{symbol}/{timeframe}] {message}"))
+
+    def _dispatch_live_status(self, status: Any) -> None:
+        self._dispatch_to_ui(lambda: self._apply_live_status(status))
+
     def _schedule_ui_poll(self) -> None:
         """Keep exactly one recurring UI poll scheduled on the Tk main thread."""
         if self._ui_poll_pending or self._ui_poll_after_id is not None:
@@ -1574,12 +1588,7 @@ class CollectionCenterPanel:
                         account_label=selected_account_label,
                         operator_authorized=True,
                         cancel_token=lambda: self._cancel_requested,
-                        progress_cb=lambda sym, prog: self._dispatch_to_ui(
-                            lambda _s=sym, _p=prog: self._log(
-                                f"[{_s}] pages={getattr(_p, 'pages_fetched', 0)} "
-                                f"candles={getattr(_p, 'candles_collected', 0)}"
-                            )
-                        ),
+                        progress_cb=self._log_backfill_progress,
                     )
                 finally:
                     await cleanup()
@@ -1970,9 +1979,7 @@ class CollectionCenterPanel:
                         older_end_ts=older_end,
                         active_ids=aids,
                         count=20,
-                        progress_cb=lambda s, t, msg: self._dispatch_to_ui(
-                            lambda _s=s, _t=t, _m=msg: self._log(f"  [{_s}/{_t}] {_m}")
-                        ),
+                        progress_cb=self._log_probe_progress,
                         cancel_check=lambda: self._cancel_requested,
                     )
                     out = save_high_res_evidence(
@@ -2366,9 +2373,7 @@ class CollectionCenterPanel:
                             reconnect_factory=lambda: _connect_live_client(
                                 saved_credentials=True, account_id=selected_account_id
                             ),
-                            status_cb=lambda st: self._dispatch_to_ui(
-                                lambda _st=st: self._apply_live_status(_st)
-                            ),
+                            status_cb=self._dispatch_live_status,
                             cancel_check=lambda: self._cancel_requested,
                         )
                         out = save_high_res_evidence(
@@ -2384,9 +2389,7 @@ class CollectionCenterPanel:
                             reconnect_factory=lambda: _connect_live_client(
                                 saved_credentials=True, account_id=selected_account_id
                             ),
-                            status_cb=lambda st: self._dispatch_to_ui(
-                                lambda _st=st: self._apply_live_status(_st)
-                            ),
+                            status_cb=self._dispatch_live_status,
                             cancel_check=lambda: self._cancel_requested,
                         )
                         out = save_high_res_evidence(
@@ -2496,7 +2499,7 @@ class CollectionCenterPanel:
                 "No high-resolution diagnostic files found under data/discovery_evidence/high_resolution/.",
             )
             return
-        win = tk.Toplevel(self)
+        win = tk.Toplevel(self.dashboard.window)
         win.title(f"High-Res Diagnostic Evidence — {latest.name}")
         win.geometry("760x520")
         txt = tk.Text(win, wrap="word", font=("Consolas", 9))

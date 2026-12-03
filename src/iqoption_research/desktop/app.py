@@ -381,6 +381,30 @@ class Dashboard:
             self._daily_preview_requested = True
             self._daily_plan_future = self.executor.submit(build_daily_research_plan, self.root)
 
+    def _show_daily_preview(self, title: str, body: str) -> None:
+        """Show a durable, main-thread-owned preview/error window."""
+        existing = getattr(self, "_daily_preview_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.destroy()
+        window = tk.Toplevel(self.window)
+        self._daily_preview_window = window
+        window.title(title)
+        window.geometry("780x560")
+        window.minsize(620, 420)
+        window.transient(self.window)
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+        frame = ttk.Frame(window, padding=12)
+        frame.pack(fill="both", expand=True)
+        text = tk.Text(frame, wrap="word", font=("Consolas", 10), relief="flat")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        text.insert("1.0", body)
+        text.configure(state="disabled")
+        window.grab_set()
+        window.focus_force()
+
     @staticmethod
     def _format_daily_plan(plan: dict[str, Any]) -> str:
         lines = [
@@ -862,16 +886,12 @@ class Dashboard:
             try:
                 self._daily_plan = plan_future.result()
                 if self._daily_preview_requested:
-                    messagebox.showinfo(
-                        "Daily Research Preview",
-                        self._format_daily_plan(self._daily_plan),
-                        parent=self.window,
+                    self._show_daily_preview(
+                        "Daily Research Preview", self._format_daily_plan(self._daily_plan)
                     )
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                messagebox.showerror(
-                    "Daily Research Preview",
-                    f"{type(exc).__name__}: {exc}",
-                    parent=self.window,
+                self._show_daily_preview(
+                    "Daily Research Preview — Error", f"{type(exc).__name__}: {exc}"
                 )
             finally:
                 self._daily_preview_requested = False

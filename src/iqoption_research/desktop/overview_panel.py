@@ -275,20 +275,21 @@ class OverviewPanel(ttk.Frame):
 
         daily_actions = ttk.Frame(cb, style="Surface.TFrame")
         daily_actions.pack(fill="x", pady=(0, SPACING["xs"]))
-        for label, callback, style_name in (
+        for index, (label, callback, style_name) in enumerate((
             ("Preview Daily Update", on_preview_daily, "TButton"),
             ("Run Daily Research Update", on_run_daily, "Primary.TButton"),
             ("Cancel", on_cancel_daily, "TButton"),
             ("View Latest Evidence", on_view_evidence, "TButton"),
             ("Export Evidence", on_export_evidence, "TButton"),
-        ):
+        )):
             button = ttk.Button(
                 daily_actions,
                 text=label,
                 command=callback or (lambda: None),
                 style=style_name,
             )
-            button.pack(side="left", padx=(0, SPACING["xs"]))
+            daily_actions.columnconfigure(index, weight=1, uniform="daily-actions")
+            button.grid(row=0, column=index, sticky="ew", padx=(0, SPACING["xs"]))
             if label == "Run Daily Research Update":
                 self.btn_run_daily = button
             elif label == "Cancel":

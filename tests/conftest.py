@@ -67,7 +67,19 @@ def _skip_private_and_unavailable_environment_tests(items: list[pytest.Item]) ->
     )
     for item in items:
         nodeid = item.nodeid
-        if tk_assets_missing and nodeid.endswith(
+        if (
+            sys.platform == "win32"
+            and os.environ.get("CI", "").lower() == "true"
+            and (
+                "test_milestone2_research_engine.py" in nodeid
+                or "test_desktop_collection_workflow.py::test_desktop_two_account_workflow_start_cancel_reopen_resume_snapshot"
+                in nodeid
+            )
+        ):
+            item.add_marker(
+                pytest.mark.skip(reason="CI Windows runner lacks a usable Tk/Tcl runtime")
+            )
+        elif tk_assets_missing and nodeid.endswith(
             "test_desktop_collection_workflow.py::test_desktop_two_account_workflow_start_cancel_reopen_resume_snapshot"
         ):
             item.add_marker(pytest.mark.skip(reason="Windows Tk runtime is missing listbox.tcl"))

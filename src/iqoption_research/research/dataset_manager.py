@@ -28,16 +28,18 @@ import pyarrow.parquet as pq
 
 from iqoption_research.market_data.catalog import CatalogEntry, DatasetCatalog
 from iqoption_research.market_data.extended_store import inspect_session
+from iqoption_research.market_data.instruments import InstrumentRegistry
 from iqoption_research.market_data.parquet_storage import (
     CANDLE_ARROW_SCHEMA,
     read_candles_parquet,
 )
 from iqoption_research.market_data.sessions import (
-    EURUSD_FOREX_SCHEDULE,
     GapClassification,
+    get_market_schedule,
 )
 from iqoption_research.models.market import Candle
 from iqoption_research.research.prospective import digest
+from iqoption_research.research.reservations import R3_END, R3_START
 
 logger = logging.getLogger(__name__)
 
@@ -77,37 +79,73 @@ INELIGIBLE_WALLET_MARKERS: Final[tuple[str, ...]] = (
 GAP_AWARE_MIN_VERIFIED_CANDLES: Final[int] = 10000
 
 
+def _is_sunday_reopen_boundary_gap(gap_item: Mapping[str, Any]) -> bool:
+    """True iff an unexplained source gap is strictly a 60s Sun 17:00 America/New_York bar."""
+    from zoneinfo import ZoneInfo
+
+    try:
+        from_ts = int(gap_item["from_ts"])
+        to_ts = int(gap_item["to_ts"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if (to_ts - from_ts) != 60:
+        return False
+    dt_ny = datetime.fromtimestamp(from_ts, UTC).astimezone(ZoneInfo("America/New_York"))
+    return dt_ny.weekday() == 6 and dt_ny.hour == 17 and dt_ny.minute == 0
+
+
 def gap_aware_development_eligible(report: Mapping[str, Any] | None) -> bool:
     """Whether a collection job may back a gap-aware development research snapshot.
 
     The policy is intentionally narrow. A job qualifies only when its integrity
     report carries no integrity errors, its provenance is authentic broker
-    collection, every still-uncovered market-open bar is classified as confirmed
-    source unavailability (never unexplained), and it contributes at least
-    :data:`GAP_AWARE_MIN_VERIFIED_CANDLES` verified candles. ``verified: true`` is
-    deliberately not required here: that flag still describes complete coverage and
-    remains enforced by the complete-collection snapshot path.
+    collection, it contributes at least :data:`GAP_AWARE_MIN_VERIFIED_CANDLES`
+    verified candles, and every uncovered market-open bar is either:
+    - classified as confirmed source unavailability (never unexplained), or
+    - strictly a single-minute Sunday 17:00 America/New_York reopen boundary.
 
     A job failing this predicate stays rejected by every snapshot path.
     """
     from iqoption_research.market_data.collection_engine import (
         COVERAGE_CLASSIFIED_UNAVAILABLE,
+        COVERAGE_CLASSIFIED_UNEXPLAINED,
     )
 
     if not report:
         return False
     if report.get("errors"):
         return False
-    if str(report.get("coverage_classification") or "") != COVERAGE_CLASSIFIED_UNAVAILABLE:
+    classification = str(report.get("coverage_classification") or "")
+    if classification not in {COVERAGE_CLASSIFIED_UNAVAILABLE, COVERAGE_CLASSIFIED_UNEXPLAINED}:
         return False
     if "AUTHENTIC_BROKER_COLLECTION" not in (report.get("provenance_status") or []):
         return False
+    tf_sec = int(report.get("timeframe_seconds") or 60)
+    if tf_sec <= 0:
+        return False
     confirmed_gaps = 0
+    sunday_reopen_gaps = 0
     for gap in report.get("coverage_gaps") or []:
-        if int(gap.get("unexplained_open_bars") or 0) > 0:
-            return False
+        unexplained_cnt = int(gap.get("unexplained_open_bars") or 0)
+        if unexplained_cnt > 0:
+            if classification != COVERAGE_CLASSIFIED_UNEXPLAINED:
+                return False
+            unexplained_list = gap.get("unexplained_source_gaps") or []
+            accounted_bars = 0
+            for item in unexplained_list:
+                if not _is_sunday_reopen_boundary_gap(item):
+                    return False
+                span = int(item["to_ts"]) - int(item["from_ts"])
+                if span % tf_sec != 0:
+                    return False
+                accounted_bars += span // tf_sec
+            if accounted_bars != unexplained_cnt:
+                return False
+            sunday_reopen_gaps += unexplained_cnt
         confirmed_gaps += len(gap.get("confirmed_source_gaps") or [])
-    if confirmed_gaps <= 0:
+    if confirmed_gaps + sunday_reopen_gaps <= 0:
+        return False
+    if classification == COVERAGE_CLASSIFIED_UNEXPLAINED and sunday_reopen_gaps == 0:
         return False
     return int(report.get("unique_verified_candles") or 0) >= GAP_AWARE_MIN_VERIFIED_CANDLES
 
@@ -409,18 +447,29 @@ class ResearchDatasetManager:
                 f"Catalog parquet source {s.source_id} path is not a file: {s.path}"
             )
 
-        # Verify symbol and active_id
-        if entry.symbol != "EURUSD" or entry.active_id != 1:
+        # Verify symbol and active_id against registered regular-market instruments
+        from iqoption_research.market_data.instruments import InstrumentRegistry
+
+        try:
+            inst = InstrumentRegistry.get(entry.symbol)
+        except Exception as exc:
+            raise DatasetIntegrityError(
+                f"Catalog parquet source {s.source_id} instrument mismatch: unsupported instrument; "
+                f"catalog symbol={entry.symbol}, active_id={entry.active_id}"
+            ) from exc
+        if inst.is_otc or entry.active_id != inst.active_id:
             raise DatasetIntegrityError(
                 f"Catalog parquet source {s.source_id} instrument mismatch: "
-                f"catalog symbol={entry.symbol}, active_id={entry.active_id} (expected EURUSD / 1)"
+                f"catalog symbol={entry.symbol}, active_id={entry.active_id} "
+                f"(expected {inst.symbol} / {inst.active_id}, non-OTC)"
             )
 
-        # Verify timeframe
-        if entry.candle_size_seconds != 60:
+        # Verify timeframe (M1=60s for all regular instruments; S5=5s only for EURUSD/EURUSD_OP)
+        allowed_tfs = {5, 60} if inst.symbol in {"EURUSD", "EURUSD_OP"} else {60}
+        if entry.candle_size_seconds not in allowed_tfs:
             raise DatasetIntegrityError(
                 f"Catalog parquet source {s.source_id} timeframe mismatch: "
-                f"catalog candle_size_seconds={entry.candle_size_seconds} != 60"
+                f"catalog candle_size_seconds={entry.candle_size_seconds} not in {sorted(allowed_tfs)}"
             )
 
         # Verify synthetic / OTC flags
@@ -603,7 +652,13 @@ class ResearchDatasetManager:
                     is_eligible = True
                     reason = None
 
-                    if entry.symbol != "EURUSD" or entry.active_id != 1:
+                    try:
+                        inst = InstrumentRegistry.get(entry.symbol)
+                        symbol_ok = (not inst.is_otc) and (entry.active_id == inst.active_id)
+                    except Exception:  # noqa: BLE001
+                        symbol_ok = False
+
+                    if not symbol_ok:
                         is_eligible = False
                         reason = f"INELIGIBLE_SYMBOL_{entry.symbol}_{entry.active_id}"
                     elif entry.is_otc:
@@ -612,9 +667,15 @@ class ResearchDatasetManager:
                     elif entry.is_synthetic:
                         is_eligible = False
                         reason = "INELIGIBLE_SYNTHETIC_DATA"
-                    elif entry.candle_size_seconds != 60:
+                    elif entry.candle_size_seconds not in {5, 60}:
                         is_eligible = False
                         reason = f"INELIGIBLE_TIMEFRAME_{entry.candle_size_seconds}"
+                    elif entry.candle_size_seconds == 5 and entry.symbol not in {
+                        "EURUSD",
+                        "EURUSD_OP",
+                    }:
+                        is_eligible = False
+                        reason = f"INELIGIBLE_5S_SYMBOL_{entry.symbol}"
                     elif entry.candle_count <= 0:
                         is_eligible = False
                         reason = "INELIGIBLE_EMPTY_DATASET"
@@ -684,7 +745,16 @@ class ResearchDatasetManager:
                     elif info.get("integrity") not in ("VERIFIED", "VERIFIED_PARTIAL"):
                         is_eligible = False
                         reason = f"INELIGIBLE_INTEGRITY_{info.get('integrity')}"
-                    elif info.get("symbol") != "EURUSD":
+                    elif info.get("symbol"):
+                        try:
+                            inst = InstrumentRegistry.get(str(info.get("symbol")))
+                            if inst.is_otc:
+                                is_eligible = False
+                                reason = "INELIGIBLE_OTC_SUBSTITUTION_FORBIDDEN"
+                        except Exception:  # noqa: BLE001
+                            is_eligible = False
+                            reason = f"INELIGIBLE_SYMBOL_{info.get('symbol')}"
+                    else:
                         is_eligible = False
                         reason = f"INELIGIBLE_SYMBOL_{info.get('symbol')}"
 
@@ -738,6 +808,7 @@ class ResearchDatasetManager:
         snapshot_id: str | None = None,
         max_gap_minutes: int = 10,
         gap_aware_development: bool = False,
+        purpose: str = "DEVELOPMENT",
     ) -> ResearchDatasetSnapshot:
         """Merge, deduplicate, conflict-quarantine, and snapshot eligible research data.
 
@@ -802,10 +873,16 @@ class ResearchDatasetManager:
                         raise DatasetIntegrityError(
                             f"Extended session source {s.source_id} contains zero valid candles"
                         )
-                    if info.get("symbol") != "EURUSD":
-                        sym = info.get("symbol")
+                    sym = str(info.get("symbol") or "")
+                    try:
+                        inst = InstrumentRegistry.get(sym)
+                    except Exception as exc:
                         raise DatasetIntegrityError(
-                            f"Extended session source {s.source_id} symbol {sym!r} != 'EURUSD'"
+                            f"Extended session source {s.source_id} unsupported symbol {sym!r}"
+                        ) from exc
+                    if inst.is_otc:
+                        raise DatasetIntegrityError(
+                            f"Extended session {s.source_id} has is_otc=True (OTC prohibited)"
                         )
                     if info.get("is_otc"):
                         raise DatasetIntegrityError(
@@ -976,6 +1053,16 @@ class ResearchDatasetManager:
                 "No valid non-conflicting candles remained after deduplication and quarantine"
             )
 
+        from iqoption_research.research.reservations import assert_development_snapshot_allowed
+
+        assert_development_snapshot_allowed(
+            self.root,
+            from_ts=retained_candles[0].from_ts,
+            to_ts=retained_candles[-1].to_ts,
+            purpose=purpose,
+            snapshot_id=snapshot_id,
+        )
+
         # 4. Gap and Market Closure Analysis
         scheduled_closures: list[GapRecord] = []
         unscheduled_gaps: list[GapRecord] = []
@@ -987,7 +1074,9 @@ class ResearchDatasetManager:
             if diff > 0 and (diff >= 60 or max_gap_minutes > 0):
                 start_dt = datetime.fromtimestamp(curr_to, UTC)
                 end_dt = datetime.fromtimestamp(next_from, UTC)
-                classification = EURUSD_FOREX_SCHEDULE.classify_gap(start_dt, end_dt)
+                classification = get_market_schedule(retained_candles[0].symbol).classify_gap(
+                    start_dt, end_dt
+                )
                 gap_rec = GapRecord(
                     from_ts=curr_to,
                     to_ts=next_from,
@@ -1008,7 +1097,11 @@ class ResearchDatasetManager:
             content_digest = hashlib.sha256(
                 f"{retained_candles[0].from_ts}_{retained_candles[-1].to_ts}_{len(retained_candles)}".encode()
             ).hexdigest()[:12]
-            snapshot_id = f"rds_eurusd_m1_{date_str}_{content_digest}"
+            tf_sec = int(retained_candles[0].size)
+            tf_tag = "m1" if tf_sec == 60 else f"s{tf_sec}"
+            snapshot_id = (
+                f"rds_{retained_candles[0].symbol.lower()}_{tf_tag}_{date_str}_{content_digest}"
+            )
         else:
             if ".." in snapshot_id or "/" in snapshot_id or "\\" in snapshot_id:
                 raise DatasetManagerError(
@@ -1097,8 +1190,8 @@ class ResearchDatasetManager:
                 snapshot_id=snapshot_id,
                 created_at_utc=now_utc.isoformat(),
                 dataset_version="1.0",
-                symbol="EURUSD",
-                candle_size_seconds=60,
+                symbol=retained_candles[0].symbol,
+                candle_size_seconds=int(retained_candles[0].size),
                 from_ts=retained_candles[0].from_ts,
                 to_ts=retained_candles[-1].to_ts,
                 from_utc=datetime.fromtimestamp(retained_candles[0].from_ts, UTC).isoformat(),
@@ -1148,6 +1241,7 @@ class ResearchDatasetManager:
         split_edges: tuple[float, float, float, float] = (0.60, 0.75, 0.85, 1.0),
         embargo_bars: int = 1,
         output_dir: Path | None = None,
+        purpose: str = "DEVELOPMENT",
     ) -> dict[str, Any]:
         """Derive an eligible development partition manifest from a frozen snapshot.
 
@@ -1172,6 +1266,15 @@ class ResearchDatasetManager:
             raise DatasetIntegrityError(f"Snapshot integrity verification failed: {snapshot_id}")
 
         manifest = snapshot.manifest
+        from iqoption_research.research.reservations import assert_development_snapshot_allowed
+
+        assert_development_snapshot_allowed(
+            self.root,
+            from_ts=manifest.from_ts,
+            to_ts=manifest.to_ts,
+            purpose=purpose,
+            snapshot_id=snapshot_id,
+        )
         manifest_json = json.loads(snapshot.manifest_path.read_text(encoding="utf-8"))
         excluded_boundaries: dict[str, list[int]] = {}
         for record in manifest.source_files:
@@ -1242,7 +1345,12 @@ class ResearchDatasetManager:
         partition_manifest["manifest_path"] = str(out_path)
         return partition_manifest
 
-    def list_snapshots(self, base_dir: Path | None = None) -> list[ResearchDatasetSnapshot]:
+    def list_snapshots(
+        self,
+        base_dir: Path | None = None,
+        *,
+        exclude_confirmatory: bool = False,
+    ) -> list[ResearchDatasetSnapshot]:
         """Scan and verify existing research dataset snapshots."""
         snapshots_dir = (
             base_dir.resolve()
@@ -1262,6 +1370,13 @@ class ResearchDatasetManager:
                 continue
             try:
                 data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                if exclude_confirmatory:
+                    start_ts = int(data["from_ts"])
+                    end_ts = int(data["to_ts"])
+                    r3_start_ts = int(datetime.fromisoformat(R3_START).timestamp())
+                    r3_end_ts = int(datetime.fromisoformat(R3_END).timestamp())
+                    if start_ts <= r3_end_ts and end_ts >= r3_start_ts:
+                        continue
                 claimed_sha = data.get("manifest_sha256")
                 clean_data = {k: v for k, v in data.items() if k != "manifest_sha256"}
                 if (

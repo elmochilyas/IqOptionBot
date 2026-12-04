@@ -360,6 +360,8 @@ def run_walk_forward_evaluation(
     min_coverage: float = 0.01,
     bootstrap_replicates: int = DEFAULT_BOOTSTRAP_REPLICATES,
     bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    out_predictions: list[dict[str, Any]] | None = None,
+    out_fold_boundaries: list[dict[str, Any]] | None = None,
 ) -> WalkForwardEvaluationReport:
     """Run leak-free chronological walk-forward validation and uncertainty analysis."""
     n_candles = len(candles)
@@ -379,9 +381,19 @@ def run_walk_forward_evaluation(
     # Filter out warmup bars from evaluation consideration
     valid_mask_all = valid_mask_all & (~feat_matrix.warmup_mask)
 
+    regimes_all: list[Any] | None = None
+    if out_predictions is not None:
+        try:
+            from iqoption_research.ml.regimes import CausalMarketRegimeClassifier
+
+            regimes_all = CausalMarketRegimeClassifier().classify_series(candles)
+        except Exception:  # noqa: BLE001
+            regimes_all = None
+
     # 2. Divide available chronological data into K expanding folds
     buffer_bars = purging_bars + embargo_bars
-    val_fold_len = (n_candles - 500) // (k_folds + 1)
+    min_train_bars = max(500, int(0.30 * n_candles)) if n_candles >= 2000 else 500
+    val_fold_len = (n_candles - min_train_bars) // (k_folds + 1)
     cal_len = max(val_fold_len // 2, 200)
 
     fold_results: list[FoldResult] = []
@@ -389,12 +401,13 @@ def run_walk_forward_evaluation(
     all_pooled_selected_mask: list[bool] = []
     all_pooled_decisions: list[str] = []
     all_pooled_true_dirs: list[str] = []
+    all_pooled_maj_dirs: list[str] = []
     all_pooled_probs: list[float] = []
     all_pooled_targets: list[int] = []
     all_pooled_timestamps: list[int] = []
 
     for fold_i in range(k_folds):
-        train_end = 500 + fold_i * val_fold_len
+        train_end = min_train_bars + fold_i * val_fold_len
         cal_start = train_end + buffer_bars
         cal_end = cal_start + cal_len
         val_start = cal_end + buffer_bars
@@ -544,9 +557,70 @@ def run_walk_forward_evaluation(
         all_pooled_selected_mask.extend(is_selected.tolist())
         all_pooled_decisions.extend(decisions)
         all_pooled_true_dirs.extend(true_dirs)
+        all_pooled_maj_dirs.extend("UP" if float(mp) >= 0.5 else "DOWN" for mp in maj_probs)
         all_pooled_probs.extend(p_up.tolist())
         all_pooled_targets.extend(y_val.tolist())
         all_pooled_timestamps.extend(ts_val.tolist())
+
+        if out_fold_boundaries is not None:
+            tr_ts = ts_all[tr_mask]
+            cal_ts = ts_all[cal_mask] if np.any(cal_mask) else tr_ts
+            out_fold_boundaries.append({
+                "fold_index": fold_i,
+                "min_train_bars_policy": min_train_bars,
+                "train_from_ts": int(tr_ts[0]),
+                "train_to_ts": int(tr_ts[-1]),
+                "cal_from_ts": int(cal_ts[0]),
+                "cal_to_ts": int(cal_ts[-1]),
+                "val_from_ts": int(ts_val[0]),
+                "val_to_ts": int(ts_val[-1]),
+                "train_samples": len(y_tr),
+                "cal_samples": len(y_cal),
+                "val_samples": int(n_val),
+            })
+
+        if out_predictions is not None:
+            val_indices = np.flatnonzero(val_mask)
+            h_sec = int(target_spec.horizon_bars) * 60
+            for t_i in range(n_val):
+                dts = int(ts_val[t_i])
+                dt_utc = datetime.fromtimestamp(dts, UTC)
+                hr = dt_utc.hour
+                if 12 <= hr < 16:
+                    sess_name = "LONDON_NY_OVERLAP"
+                elif 7 <= hr < 12:
+                    sess_name = "LONDON_EUROPEAN"
+                elif 16 <= hr < 21:
+                    sess_name = "NEW_YORK_US"
+                elif 0 <= hr < 7:
+                    sess_name = "TOKYO_ASIAN"
+                else:
+                    sess_name = "OFF_HOURS"
+
+                regime_str = "UNKNOWN"
+                if regimes_all is not None:
+                    c_idx = int(val_indices[t_i])
+                    if 0 <= c_idx < len(regimes_all):
+                        reg = regimes_all[c_idx]
+                        regime_str = f"{reg.volatility.value}|{reg.trend.value}"
+
+                out_predictions.append({
+                    "trial_id": trial_id,
+                    "fold_index": fold_i,
+                    "decision_ts": dts,
+                    "target_ts": dts + h_sec,
+                    "actual_label": int(y_val[t_i]),
+                    "uncalibrated_prob_up": float(val_raw_probs[t_i, 1]),
+                    "calibrated_prob_up": float(p_up[t_i]),
+                    "predicted_direction": decisions[t_i],
+                    "accepted": bool(is_selected[t_i]),
+                    "confidence_threshold": float(confidence_threshold),
+                    "baseline_prob_up": float(maj_probs[t_i]),
+                    "baseline_direction": "UP" if maj_probs[t_i] >= 0.5 else "DOWN",
+                    "utc_hour": hr,
+                    "utc_session": sess_name,
+                    "market_regime": regime_str,
+                })
 
     # 3. Pooled Out-Of-Sample Performance
     tot_opps = len(all_pooled_targets)
@@ -636,13 +710,13 @@ def run_walk_forward_evaluation(
     worst_fold = min(fold_accs) if fold_accs else None
     fold_std = float(np.std(fold_accs, ddof=1)) if len(fold_accs) > 1 else None
 
-    # Majority baseline on exact same selected observations
+    # Fold-causal majority baseline on exact same selected observations
+    # (matches saved baseline_direction in prediction artifacts)
     maj_tot_wins = 0
-    # Class frequency of 1 across pooled targets
-    p1_emp = float(np.mean(all_pooled_targets)) if all_pooled_targets else 0.5
-    maj_dir = "UP" if p1_emp >= 0.5 else "DOWN"
-    for sel, td in zip(all_pooled_selected_mask, all_pooled_true_dirs, strict=False):
-        if sel and maj_dir == td:
+    for sel, md, td in zip(
+        all_pooled_selected_mask, all_pooled_maj_dirs, all_pooled_true_dirs, strict=False
+    ):
+        if sel and md == td:
             maj_tot_wins += 1
     maj_acc_on_mask = maj_tot_wins / tot_selected if tot_selected > 0 else None
     baseline_imp = (

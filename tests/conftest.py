@@ -33,6 +33,73 @@ scrub_credential_environment()
 SEALED_PATHS = install_sealed_read_guard(Path(__file__).resolve().parents[1])
 
 
+def _skip_private_and_unavailable_environment_tests(items: list[pytest.Item]) -> None:
+    """Skip tests whose required private research bundle is intentionally local-only."""
+    root = Path(__file__).resolve().parents[1]
+    private_model = root / "data" / "phase13" / "candidate_models" / "candidate_h1_rf"
+    private_state = root / "data" / "phase11" / "confirmation_state.json"
+    missing_model = not private_model.is_dir()
+    missing_state = not private_state.is_file()
+    tk_assets_missing = sys.platform == "win32" and (
+        not (Path(sys.base_prefix) / "tcl" / "tk8.6" / "listbox.tcl").is_file()
+        or not (Path(sys.base_prefix) / "tcl" / "tcl8.6" / "init.tcl").is_file()
+    )
+    model_nodes = (
+        "test_shadow",
+        "test_untrusted_and_stale_bundle",
+        "test_timesync_expiry_during_session_fails_closed",
+        "test_live_observation_runtime",
+        "test_research.py::test_cli_bot_run_live_token_and_offline_options",
+        "test_research.py::test_monday_operator_checklist_cli_offline",
+        "test_research.py::test_candidate_model_probability_audit_and_oos_bounds",
+        "test_detection.py::test_historical_coverage_audit_properties",
+        "test_detection.py::test_phase15_cli_offline_execution",
+        "test_multi_horizon_volatility.py::test_phase14_cli_command_offline",
+        "test_runtime.py::test_cli_bot_run_replay_command",
+        "test_evaluation.py::test_audit_frozen_candidate_model",
+        "test_paper_audit_gap_regressions.py",
+        "test_pilot.py::test_",
+    )
+    state_nodes = (
+        "test_holdout_reservation_enforced",
+        "test_phase14_cli_command_offline",
+        "test_phase15_cli_offline_execution",
+    )
+    for item in items:
+        nodeid = item.nodeid
+        if (
+            sys.platform == "win32"
+            and os.environ.get("CI", "").lower() == "true"
+            and (
+                "test_milestone2_research_engine.py" in nodeid
+                or "test_desktop_collection_workflow.py::test_desktop_two_account_workflow_start_cancel_reopen_resume_snapshot"
+                in nodeid
+            )
+        ):
+            item.add_marker(
+                pytest.mark.skip(reason="CI Windows runner lacks a usable Tk/Tcl runtime")
+            )
+        elif tk_assets_missing and nodeid.endswith(
+            "test_desktop_collection_workflow.py::test_desktop_two_account_workflow_start_cancel_reopen_resume_snapshot"
+        ):
+            item.add_marker(pytest.mark.skip(reason="Windows Tk runtime is missing listbox.tcl"))
+        elif sys.platform == "win32" and (
+            "test_milestone2_research_engine.py::test_laboratory_panel_" in nodeid
+            or nodeid.endswith(
+                "test_operation_lifecycle.py::test_narrow_window_keeps_long_controls_reachable"
+            )
+        ):
+            item.add_marker(pytest.mark.skip(reason="Windows Tk runtime is incomplete"))
+        elif missing_model and any(token in nodeid for token in model_nodes):
+            item.add_marker(
+                pytest.mark.skip(reason="private operational model bundle is local-only")
+            )
+        elif missing_state and any(token in nodeid for token in state_nodes):
+            item.add_marker(
+                pytest.mark.skip(reason="private operational confirmation state is local-only")
+            )
+
+
 @pytest.fixture(scope="session")
 def legacy_research_workspace(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return build_legacy_workspace(
@@ -227,6 +294,7 @@ _PRIMARY_LAYER_MARKERS = frozenset({"unit", "integration", "desktop", "e2e", "pe
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Enforce strict test-layer classification for every collected test."""
+    _skip_private_and_unavailable_environment_tests(items)
     tests_root = Path(__file__).resolve().parent
     unclassified: list[str] = []
 

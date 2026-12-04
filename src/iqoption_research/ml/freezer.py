@@ -741,6 +741,19 @@ def freeze_and_evaluate_candidate(
     is_synthetic: bool = False,
 ) -> FrozenCandidateBundle:
     """Enforce strict Stage B freeze followed by Stage C independent evaluation."""
+    if partition_manifest.snapshot_id != snapshot.manifest.snapshot_id:
+        raise ValueError(
+            f"Partition manifest '{partition_manifest.manifest_id}' belongs to snapshot "
+            f"'{partition_manifest.snapshot_id}', not '{snapshot.manifest.snapshot_id}'."
+        )
+    expected_sha = (
+        getattr(snapshot.manifest, "parquet_sha256", None) or snapshot.manifest.sha256_checksum
+    )
+    if partition_manifest.snapshot_sha256 != expected_sha:
+        raise ValueError(
+            f"Partition manifest '{partition_manifest.manifest_id}' snapshot SHA-256 mismatch: "
+            f"expected '{expected_sha}', got '{partition_manifest.snapshot_sha256}'."
+        )
     candles_all = snapshot.load_candles()
     partitions = extract_partition_candles(candles_all, partition_manifest)
     train_c = partitions["train"]

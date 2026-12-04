@@ -573,8 +573,18 @@ class Phase45Runner:
             )
 
         populations: dict[int, tuple[ResearchDatasetGovernanceManifest, list[Candle]]] = {}
+        from iqoption_research.research.reservations import assert_development_snapshot_allowed
+
         for path in manifests:
             manifest, candles = self._load_population(path)
+            if candles:
+                assert_development_snapshot_allowed(
+                    self.repo_root,
+                    from_ts=candles[0].from_ts,
+                    to_ts=candles[-1].to_ts,
+                    purpose="DEVELOPMENT",
+                    snapshot_id=manifest.manifest_id,
+                )
             if manifest.timeframe_seconds in populations:
                 raise ValueError(
                     f"Duplicate Phase45 development manifest for {manifest.timeframe_seconds}s"

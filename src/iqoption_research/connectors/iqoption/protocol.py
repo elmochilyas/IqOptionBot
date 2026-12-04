@@ -24,6 +24,7 @@ MSG_BALANCES = "balances"
 MSG_GET_PROFILE = "get-profile"
 MSG_GET_BALANCES = "get-balances"
 MSG_GET_CANDLES = "get-candles"
+MSG_GET_INITIALIZATION_DATA = "get-initialization-data"
 MSG_SUBSCRIBE = "subscribeMessage"
 MSG_UNSUBSCRIBE = "unsubscribeMessage"
 MSG_CANDLE_GENERATED = "candle-generated"
@@ -44,6 +45,7 @@ ALLOWED_OUTGOING_SEND_MESSAGES: frozenset[str] = frozenset({
     MSG_GET_CANDLES,
     MSG_GET_PROFILE,
     MSG_GET_BALANCES,
+    MSG_GET_INITIALIZATION_DATA,
 })
 
 ALLOWED_OUTGOING_SUBSCRIPTION_NAMES: frozenset[str] = frozenset({
@@ -135,6 +137,20 @@ class OutgoingGetBalancesRequestFrame(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: Literal["sendMessage"]
     msg: OutgoingGetBalancesRequestMsg
+    request_id: str | None = None
+
+
+class OutgoingGetInitializationDataRequestMsg(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Literal["get-initialization-data"]
+    version: str = Field(default="4.0", pattern=r"^[0-9]+(\.[0-9]+)*$")
+    body: dict[str, Any] = Field(default_factory=dict, max_length=0)
+
+
+class OutgoingGetInitializationDataRequestFrame(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Literal["sendMessage"]
+    msg: OutgoingGetInitializationDataRequestMsg
     request_id: str | None = None
 
 
@@ -447,6 +463,8 @@ def validate_outgoing_frame(frame: dict[str, Any]) -> None:
                 OutgoingGetProfileRequestFrame.model_validate(frame)
             elif inner_name == MSG_GET_BALANCES:
                 OutgoingGetBalancesRequestFrame.model_validate(frame)
+            elif inner_name == MSG_GET_INITIALIZATION_DATA:
+                OutgoingGetInitializationDataRequestFrame.model_validate(frame)
             else:
                 raise TradingNotAllowedError(f"Unhandled sendMessage operation: {inner_name!r}")
         elif name == MSG_GET_PROFILE:
@@ -466,6 +484,112 @@ def validate_outgoing_frame(frame: dict[str, Any]) -> None:
 
 SPOT_ALLOWED_ACTIVE_IDS: Final[tuple[int, ...]] = (1,)
 SPOT_ALLOWED_TIMEFRAMES: Final[tuple[int, ...]] = (60, 300, 900)
+OPTIONS_PRODUCT_RESEARCH_ACTIVE_IDS: Final[tuple[int, ...]] = (1861, 1862, 1865, 1867)
+MULTI_ASSET_RESEARCH_ACTIVE_IDS: Final[tuple[int, ...]] = (
+    *SPOT_ALLOWED_ACTIVE_IDS,
+    *OPTIONS_PRODUCT_RESEARCH_ACTIVE_IDS,
+)
+DIAGNOSTIC_PROBE_ACTIVE_IDS: Final[tuple[int, ...]] = (1, 1861, 1862, 1865, 1867)
+DIAGNOSTIC_PROBE_MAX_COUNT: Final[int] = 20
+HIGH_RES_DIAGNOSTIC_ACTIVE_IDS: Final[tuple[int, ...]] = (1, 1861)
+HIGH_RES_DIAGNOSTIC_TIMEFRAMES: Final[tuple[int, ...]] = (1, 5, 10, 15, 30, 60)
+HIGH_RES_DIAGNOSTIC_MAX_COUNT: Final[int] = 20
+HIGH_RES_5S_ACTIVE_IDS: Final[tuple[int, ...]] = (1, 1861)
+HIGH_RES_5S_TIMEFRAMES: Final[tuple[int, ...]] = (5, 60)
+
+
+def validate_high_res_diagnostic_frame(
+    frame: dict[str, Any],
+    *,
+    authenticated: bool,
+) -> None:
+    """Strict allowlist for scoped Milestone 5A high-resolution diagnostic probes and live observation.
+
+    Permits only:
+    - get-candles v2.0 for active_id in (1, 1861), size in (1, 5, 10, 15, 30, 60), 1 <= count <= 20
+    - subscribeMessage / unsubscribeMessage for candle-generated on (1, 1861) and (1, 5, 10, 15, 30, 60)
+    Rejects all trading, balance switching, OTC, and bulk requests fail-closed.
+    """
+    validate_outgoing_frame(frame)
+    if not authenticated:
+        raise TradingNotAllowedError("High-res diagnostic requires authenticated read-only session")
+    frame_name = frame.get("name")
+    if frame_name == "sendMessage":
+        msg = frame.get("msg")
+        if (
+            isinstance(msg, dict)
+            and msg.get("name") == MSG_GET_CANDLES
+            and msg.get("version") == "2.0"
+        ):
+            body = msg.get("body")
+            if (
+                isinstance(body, dict)
+                and set(body) == {"active_id", "size", "count", "to"}
+                and all(type(value) is int for value in body.values())
+                and body["active_id"] in HIGH_RES_DIAGNOSTIC_ACTIVE_IDS
+                and body["size"] in HIGH_RES_DIAGNOSTIC_TIMEFRAMES
+                and 1 <= body["count"] <= HIGH_RES_DIAGNOSTIC_MAX_COUNT
+                and body["to"] > 0
+            ):
+                return
+    elif frame_name in (MSG_SUBSCRIBE, MSG_UNSUBSCRIBE):
+        msg = frame.get("msg")
+        params = msg.get("params") if isinstance(msg, dict) else None
+        rf = params.get("routingFilters") if isinstance(params, dict) else None
+        if (
+            isinstance(msg, dict)
+            and msg.get("name") == MSG_CANDLE_GENERATED
+            and isinstance(rf, dict)
+            and set(rf) == {"active_id", "size"}
+            and type(rf["active_id"]) is int
+            and type(rf["size"]) is int
+            and rf["active_id"] in HIGH_RES_DIAGNOSTIC_ACTIVE_IDS
+            and rf["size"] in HIGH_RES_DIAGNOSTIC_TIMEFRAMES
+        ):
+            return
+    raise TradingNotAllowedError(
+        "Frame outside Milestone 5A high-resolution diagnostic scope "
+        f"(active_ids={HIGH_RES_DIAGNOSTIC_ACTIVE_IDS}, sizes={HIGH_RES_DIAGNOSTIC_TIMEFRAMES})"
+    )
+
+
+def validate_diagnostic_candle_probe_frame(
+    frame: dict[str, Any],
+    *,
+    authenticated: bool,
+) -> None:
+    """Strict allowlist for bounded (<=20 M1 bars) diagnostic candle availability probes.
+
+    Permits only EURUSD reference (1) and the exact discovered regular-market
+    options IDs (1861, 1862, 1865, 1867) for M1 (60s) probes with 1 <= count <= 20.
+    Never used for bulk collection or unrestricted active-ID expansion.
+    """
+    validate_outgoing_frame(frame)
+    if not authenticated:
+        raise TradingNotAllowedError("Diagnostic probe requires authenticated read-only session")
+    if frame.get("name") != "sendMessage":
+        raise TradingNotAllowedError("Diagnostic probe permits only sendMessage get-candles")
+    msg = frame.get("msg")
+    if (
+        not isinstance(msg, dict)
+        or msg.get("name") != MSG_GET_CANDLES
+        or msg.get("version") != "2.0"
+    ):
+        raise TradingNotAllowedError("Diagnostic probe permits only get-candles v2.0")
+    body = msg.get("body")
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"active_id", "size", "count", "to"}
+        or not all(type(value) is int for value in body.values())
+        or body["active_id"] not in DIAGNOSTIC_PROBE_ACTIVE_IDS
+        or body["size"] != 60
+        or not (1 <= body["count"] <= DIAGNOSTIC_PROBE_MAX_COUNT)
+        or body["to"] <= 0
+    ):
+        raise TradingNotAllowedError(
+            "Frame outside bounded diagnostic probe scope "
+            f"(active_ids={DIAGNOSTIC_PROBE_ACTIVE_IDS}, size=60, 1<=count<={DIAGNOSTIC_PROBE_MAX_COUNT})"
+        )
 
 
 def validate_spot_market_data_frame(
@@ -495,6 +619,12 @@ def validate_spot_market_data_frame(
         if (
             inner_name in (MSG_GET_PROFILE, MSG_GET_BALANCES)
             and msg.get("version") == "1.0"
+            and msg.get("body") == {}
+        ):
+            return
+        if (
+            inner_name == MSG_GET_INITIALIZATION_DATA
+            and msg.get("version") == "4.0"
             and msg.get("body") == {}
         ):
             return

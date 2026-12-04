@@ -228,6 +228,32 @@ def load_reservations(
     return ReservationManifest(document)
 
 
+def r2_capacity_summary() -> dict[str, int]:
+    """Compute exact market-open M1 bar capacity for R2 and the Nov 30 uncovered gap."""
+    from iqoption_research.market_data.sessions import EURUSD_FOREX_SCHEDULE
+
+    r2_s = int(_parse_utc(R2_START).timestamp())
+    r2_e = int(_parse_utc(R2_END).timestamp()) + 60
+    r2_open = sum(
+        1
+        for ts in range(r2_s, r2_e, 60)
+        if EURUSD_FOREX_SCHEDULE.is_market_open(datetime.fromtimestamp(ts, UTC))
+    )
+    u_s = int(_parse_utc(UNCOVERED_START).timestamp())
+    u_e = int(_parse_utc(UNCOVERED_END).timestamp())
+    u_open = sum(
+        1
+        for ts in range(u_s, u_e, 60)
+        if EURUSD_FOREX_SCHEDULE.is_market_open(datetime.fromtimestamp(ts, UTC))
+    )
+    return {
+        "r2_max_attainable_m1": r2_open,
+        "nov30_uncovered_m1": u_open,
+        "overall_objective_min": 20000,
+        "overall_objective_max": 30000,
+    }
+
+
 def assert_development_snapshot_allowed(
     root: Path,
     *,

@@ -11,7 +11,6 @@ from tkinter import messagebox, ttk
 from typing import TYPE_CHECKING, Any
 
 from iqoption_research.auth.vault import WindowsCredentialVault
-from iqoption_research.market_data.collection_engine import collection_center_summary_text
 from iqoption_research.market_data.collection_policy import (
     CONTINUOUS_POLICY,
     LEGACY_POLICY,
@@ -21,7 +20,6 @@ from iqoption_research.market_data.extended import (
     ScheduledMarketClosure,
 )
 from iqoption_research.market_data.extended_store import library
-from iqoption_research.research.dataset_manager import ResearchDatasetManager
 
 if TYPE_CHECKING:
     from iqoption_research.desktop.app import Dashboard
@@ -64,8 +62,15 @@ class WorkstationPanels:
         coll_host = collector_notebook or notebook
         self.account_frame = ttk.Frame(acct_host, padding=16)
         acct_host.add(self.account_frame, text="Accounts")
+        self.vault_available = True
         self.account_status = ttk.Label(self.account_frame, text=self.message, wraplength=1000)
         self.account_status.pack(anchor="w", pady=6)
+        self.vault_status_label = ttk.Label(
+            self.account_frame,
+            text="Credential Vault: Checking availability…",
+            wraplength=1000,
+        )
+        self.vault_status_label.pack(anchor="w", pady=(0, 6))
         self.account_list = ttk.Combobox(self.account_frame, state="readonly", width=68)
         self.account_list.pack(anchor="w", pady=8)
         self.account_list.bind("<<ComboboxSelected>>", self.select)
@@ -109,7 +114,7 @@ class WorkstationPanels:
         coll_host.add(collector, text="Continuous Live Collection")
         ttk.Label(
             collector,
-            text="Continuous Live Collection · regular EURUSD · M1",
+            text="Continuous Live Collection · Asset: EURUSD · Timeframe: 60s (M1) · Read-Only",
             font=("Segoe UI", 14, "bold"),
         ).pack(anchor="w")
         ttk.Label(
@@ -118,7 +123,8 @@ class WorkstationPanels:
             text=(
                 "Read-only sustained collection. Supports 30m-24h or Until manually stopped under "
                 "the Continuous Policy, or legacy Phase 38 (<=120m). Requires explicit Start; "
-                "no automatic restart after manual Stop."
+                "no automatic restart after manual Stop. Live observations are NOT automatically "
+                "research-eligible."
             ),
         ).pack(anchor="w", pady=8)
         bar = ttk.Frame(collector)
@@ -150,7 +156,6 @@ class WorkstationPanels:
         self.stop_button.pack(side="left")
         self.collector_status = ttk.Label(collector, wraplength=1050, justify="left")
         self.collector_status.pack(anchor="w", pady=16)
-        self.library_text = dashboard.text_tab(notebook, "Data Library")
         self.refresh()
 
     def busy(self) -> bool:
@@ -162,9 +167,9 @@ class WorkstationPanels:
         )
 
     def _on_policy_change(self, _event: object = None) -> None:
-        policy = (
-            CONTINUOUS_POLICY if self.policy_var.get() == "Continuous Read-Only" else LEGACY_POLICY
-        )
+        policy_control = getattr(self, "policy_var", None)
+        policy_name = policy_control.get() if policy_control is not None else "Continuous Read-Only"
+        policy = CONTINUOUS_POLICY if policy_name == "Continuous Read-Only" else LEGACY_POLICY
         choices = list(policy.choices())
         self.duration.configure(values=choices)
         if self.duration.get() not in choices:
@@ -181,20 +186,18 @@ class WorkstationPanels:
                 store.remember(selected)
             accounts = {a.account_id: a.label for a in store.list_accounts()}
             remembered = store.remembered_account()
+            vault_available = True
             message = "Native Windows vault verified · passwords stay in the vault"
         except Exception as exc:  # noqa: BLE001 - no backend payloads in UI or logs
             accounts, remembered = {}, None
+            vault_available = False
             message = f"Vault unavailable or operation failed: {type(exc).__name__}"
         return {
             "accounts": accounts,
             "remembered": remembered,
+            "vault_available": vault_available,
             "message": message,
             "library": library(self.dashboard.root),
-            "historical_library": collection_center_summary_text(self.dashboard.root),
-            "snapshots": "\n".join(
-                f"{s.manifest.snapshot_id}: {s.manifest.total_candles:,} candles"
-                for s in ResearchDatasetManager(self.dashboard.root).list_snapshots()
-            ),
         }
 
     def refresh(self) -> None:
@@ -202,6 +205,19 @@ class WorkstationPanels:
             self.future = self.dashboard.executor.submit(self._read)
 
     def select(self, _event: object = None) -> None:
+        if self.busy():
+            if self.selection.selected in self.selection.accounts:
+                self.account_list.current(
+                    list(self.selection.accounts).index(self.selection.selected)
+                )
+            else:
+                self.account_list.set("")
+            messagebox.showerror(
+                "Account selection",
+                "Account changes are blocked while a collector or foreground session is active.",
+                parent=self.dashboard.window,
+            )
+            return
         try:
             ids = list(self.selection.accounts)
             index = self.account_list.current()
@@ -212,6 +228,9 @@ class WorkstationPanels:
                 )
             if self.dashboard.snapshot is not None:
                 self.dashboard.render()
+            sync = getattr(self.dashboard, "sync_account_header", None)
+            if callable(sync):
+                sync()
         except ValueError as exc:
             messagebox.showerror("Account selection", str(exc), parent=self.dashboard.window)
 
@@ -252,9 +271,38 @@ class WorkstationPanels:
         if self.busy() or self.selection.selected is None:
             return
         selected_account = self.selection.selected
-        selected_minutes = int(self.duration.get())
+        raw_duration = str(self.duration.get()).strip()
+        policy_control = getattr(self, "policy_var", None)
+        policy_name = policy_control.get() if policy_control is not None else "Continuous Read-Only"
+        policy = CONTINUOUS_POLICY if policy_name == "Continuous Read-Only" else LEGACY_POLICY
+        if raw_duration.isdigit():
+            selected_minutes = int(raw_duration)
+            until_stopped = False
+        else:
+            selected_minutes_opt, until_stopped = policy.parse_choice(raw_duration)
+            selected_minutes = selected_minutes_opt if selected_minutes_opt is not None else 0
+        target_control = getattr(self, "target_candles", None)
+        raw_target = target_control.get().strip() if target_control is not None else ""
+        target_eligible: int | None = None
+        if raw_target:
+            try:
+                target_eligible = int(raw_target)
+                if target_eligible <= 0:
+                    raise ValueError
+            except ValueError:
+                self.message = (
+                    "Collection launch refused: Eligible target must be a positive integer."
+                )
+                self.dashboard.state.configure(text=self.message)
+                return
         try:
-            self.dashboard.process.start_collection(selected_account, selected_minutes)
+            self.dashboard.process.start_collection(
+                selected_account,
+                selected_minutes,
+                policy_name=policy.name,
+                until_stopped=until_stopped,
+                target_eligible_candles=target_eligible,
+            )
             self.dashboard.state.configure(
                 text="Extended collection authorized; supervise the console."
             )
@@ -278,7 +326,12 @@ class WorkstationPanels:
             ):
                 try:
                     self.dashboard.process.start_collection(
-                        selected_account, selected_minutes, allow_shortened=True
+                        selected_account,
+                        selected_minutes,
+                        allow_shortened=True,
+                        policy_name=policy.name,
+                        until_stopped=until_stopped,
+                        target_eligible_candles=target_eligible,
                     )
                     self.dashboard.state.configure(
                         text=(
@@ -312,6 +365,15 @@ class WorkstationPanels:
         if self.future is not None and self.future.done():
             try:
                 result = self.future.result()
+                self.vault_available = bool(result.get("vault_available", True))
+                if hasattr(self, "vault_status_label"):
+                    self.vault_status_label.configure(
+                        text=(
+                            "Credential Vault: Available (Windows Credential Vault · no plaintext storage)"
+                            if self.vault_available
+                            else f"Credential Vault: Unavailable — persistent password storage disabled ({result.get('message', '')})"
+                        )
+                    )
                 self.selection.accounts = result["accounts"]
                 self.message, self.rows = result["message"], result["library"]
                 if not self.loaded:
@@ -329,30 +391,31 @@ class WorkstationPanels:
                     )
                 else:
                     self.account_list.set("")
+                sync = getattr(self.dashboard, "sync_account_header", None)
+                if callable(sync):
+                    sync()
                 self.loaded = True
-                self.dashboard.write(
-                    self.library_text,
-                    "OBSERVATION SESSION LIBRARY — not historical catalog or predictions\n\n"
-                    + (
-                        "\n\n".join(self.library_summary(row) for row in self.rows)
-                        if self.rows
-                        else "No collection sessions yet. No broker connection was opened."
-                    )
-                    + "\n\n"
-                    + result.get("historical_library", "")
-                    + "\n\nIMMUTABLE RESEARCH SNAPSHOTS\n"
-                    + result.get("snapshots", "")
-                    + "\n\nModel Laboratory → Refresh → Prepare Research Snapshot. "
-                    "Only eligible sources are merged; this does not authorize training.",
-                )
+                data_lib = getattr(self.dashboard, "data_library", None)
+                if data_lib is not None and hasattr(data_lib, "refresh"):
+                    data_lib.refresh()
+                coll_jobs = getattr(self.dashboard, "collection_jobs", None)
+                if coll_jobs is not None and hasattr(coll_jobs, "refresh"):
+                    coll_jobs.refresh()
+                ov_refresh = getattr(self.dashboard, "refresh_overview", None)
+                if callable(ov_refresh):
+                    ov_refresh()
                 if self.dashboard.snapshot is not None:
                     self.dashboard.render()
             except Exception as exc:  # noqa: BLE001
                 self.message = f"Offline library failed: {type(exc).__name__}"
             self.future = None
         busy = self.busy()
+        vault_available = getattr(self, "vault_available", True)
         for control in [*self.controls, self.remember_button]:
-            control.state(["disabled" if busy else "!disabled"])
+            if not vault_available and self.controls and control is not self.controls[-1]:
+                control.state(["disabled"])
+            else:
+                control.state(["disabled" if busy else "!disabled"])
         self.account_list.configure(state="disabled" if busy else "readonly")
         self.duration.configure(state="disabled" if busy else "readonly")
         self.start_button.state([
@@ -440,6 +503,7 @@ class WorkstationPanels:
                 + f"{elapsed_label}"
                 + (f"  /  {remaining_label}" if remaining_label else "")
                 + f"\nValid candles: {display_state.get('valid_candles', 0)}   "
+                f"Research eligible: {display_state.get('research_eligible_candles', 0)}   "
                 f"Rejected: {display_state.get('rejected_candles', 0)}"
                 f"   Duplicates: {display_state.get('duplicate_boundaries', 0)}\n"
                 f"Missing boundaries: {display_state.get('missing_boundaries', [])}\n"
@@ -450,8 +514,26 @@ class WorkstationPanels:
                 + f"Storage: {destination}\n"
                 "Source: IQ Option broker quotes · receipt verification in Data Library\n"
                 f"Last completed operation: {self.dashboard.last_session or 'none'}"
+                + self._format_failure_details(display_state.get("failure_details"))
             )
         )
+
+    @staticmethod
+    def _format_failure_details(details: Any) -> str:
+        if not isinstance(details, dict):
+            return ""
+        op = details.get("operation", "unknown")
+        exc_type = details.get("exception_type", "unknown")
+        res = details.get("resource", "unknown")
+        preserved = details.get("preserved_valid_candles", 0)
+        action = details.get("recovery_action", "")
+        text = (
+            f"\nFailure details: operation={op} · error={exc_type} · "
+            f"resource={res} · preserved={preserved} candle(s)"
+        )
+        if action:
+            text += f"\nRecovery: {action}"
+        return text
 
     def overview(self) -> str:
         count = sum(row["valid_candles"] for row in self.rows if row.get("integrity") != "FAILED")

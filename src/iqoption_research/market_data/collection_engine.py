@@ -1718,6 +1718,7 @@ class HistoricalCollectionCoordinator:
                 "job_id": job_id,
                 "symbol": ckpt.symbol,
                 "status": ckpt.status,
+                "timeframe_seconds": ckpt.timeframe_seconds,
                 "verified": verified,
                 "requested_from_utc": datetime.fromtimestamp(
                     ckpt.requested_from_ts, UTC
@@ -2654,7 +2655,8 @@ class HistoricalCollectionCoordinator:
     ) -> list[MissingInterval]:
         """Analyze local catalog and snapshot coverage to isolate missing intervals."""
         dataset_mgr = ResearchDatasetManager(self.repo_root)
-        snapshots = dataset_mgr.list_snapshots()
+        snapshots = dataset_mgr.list_snapshots(exclude_confirmatory=True)
+        expected_active_id = int(InstrumentRegistry.get(symbol).active_id)
 
         existing_timestamps: set[int] = set()
         for snap in snapshots:
@@ -2672,10 +2674,13 @@ class HistoricalCollectionCoordinator:
                 try:
                     import pyarrow.parquet as pq
 
-                    table = pq.read_table(snap.parquet_path, columns=["from_ts"])
-                    for ts in table.column("from_ts").to_pylist():
-                        if start_ts <= ts < end_ts:
-                            existing_timestamps.add(ts)
+                    snap.verify_integrity()
+                    table = pq.read_table(snap.parquet_path, columns=["from_ts", "active_id"])
+                    f_list = table.column("from_ts").to_pylist()
+                    a_list = table.column("active_id").to_pylist()
+                    for ts, aid in zip(f_list, a_list, strict=True):
+                        if int(aid) == expected_active_id and start_ts <= ts < end_ts:
+                            existing_timestamps.add(int(ts))
                 except Exception as exc:  # noqa: BLE001
                     logger.debug(
                         "Could not inspect snapshot %s: %s", snap.manifest.snapshot_id, exc
@@ -2743,6 +2748,20 @@ class HistoricalCollectionCoordinator:
 
         if end_ts <= start_ts:
             raise ValueError(f"end_utc ({end_utc}) must be strictly after start_utc ({start_utc})")
+        if timeframe_seconds <= 0:
+            raise ValueError("timeframe_seconds must be positive")
+        if start_ts % timeframe_seconds or end_ts % timeframe_seconds:
+            raise ValueError(
+                f"Collection boundaries must align to {timeframe_seconds}s candle boundaries."
+            )
+        latest_closed_boundary = int(datetime.now(UTC).timestamp()) // timeframe_seconds
+        latest_closed_boundary *= timeframe_seconds
+        if end_ts > latest_closed_boundary:
+            raise ValueError(
+                f"end_utc ({end_utc}) extends beyond the latest completed "
+                f"{timeframe_seconds}s candle boundary "
+                f"({datetime.fromtimestamp(latest_closed_boundary, UTC).isoformat()})."
+            )
 
         canonical_symbol = InstrumentRegistry.normalize_symbol(symbol)
         missing = self.inspect_coverage(canonical_symbol, start_ts, end_ts, timeframe_seconds)

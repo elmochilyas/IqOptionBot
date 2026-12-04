@@ -48,6 +48,8 @@ from iqoption_research.connectors.iqoption.protocol import (
     decode_frame,
     encode_frame,
     parse_authenticated,
+    validate_diagnostic_candle_probe_frame,
+    validate_high_res_diagnostic_frame,
     validate_outgoing_frame,
     validate_spot_market_data_frame,
     validate_timing_frame,
@@ -845,6 +847,8 @@ class IQOptionWebSocketClient:
         *,
         request_id: str,
         timeout: float | None = None,
+        diagnostic_probe: bool = False,
+        high_res_diagnostic: bool = False,
     ) -> dict[str, Any]:
         """Send a request frame and await the correlated response."""
         if self._ws is None:
@@ -869,7 +873,11 @@ class IQOptionWebSocketClient:
                     self._timing_recorder.record_request_sent(
                         request_id, name, time.perf_counter_ns()
                     )
-            await self._send_raw({"name": name, "msg": msg, "request_id": request_id})
+            await self._send_raw(
+                {"name": name, "msg": msg, "request_id": request_id},
+                diagnostic_probe=diagnostic_probe,
+                high_res_diagnostic=high_res_diagnostic,
+            )
             return await asyncio.wait_for(future, timeout=timeout)
         except TimeoutError as exc:
             raise RequestTimeoutError(
@@ -878,9 +886,19 @@ class IQOptionWebSocketClient:
         finally:
             self._pending.pop(request_id, None)
 
-    async def send(self, name: str, msg: dict[str, Any], *, request_id: str = "") -> None:
+    async def send(
+        self,
+        name: str,
+        msg: dict[str, Any],
+        *,
+        request_id: str = "",
+        high_res_diagnostic: bool = False,
+    ) -> None:
         """Fire-and-forget send (used for subscribe/unsubscribe)."""
-        await self._send_raw({"name": name, "msg": msg, "request_id": request_id})
+        await self._send_raw(
+            {"name": name, "msg": msg, "request_id": request_id},
+            high_res_diagnostic=high_res_diagnostic,
+        )
 
     def subscribe_candles(self, active_id: int, size: int) -> asyncio.Queue[Any]:
         key: SubscriptionKey = (MSG_CANDLE_GENERATED, active_id, size)
@@ -915,11 +933,21 @@ class IQOptionWebSocketClient:
 
     # ----- internals -----
 
-    async def _send_raw(self, payload: dict[str, Any]) -> None:
+    async def _send_raw(
+        self,
+        payload: dict[str, Any],
+        *,
+        diagnostic_probe: bool = False,
+        high_res_diagnostic: bool = False,
+    ) -> None:
         if self._ws is None:
             raise ConnectionError("Not connected")
         async with self._send_lock:
-            if self._config.spot_market_data_only:
+            if high_res_diagnostic:
+                validate_high_res_diagnostic_frame(payload, authenticated=self.is_authenticated)
+            elif diagnostic_probe:
+                validate_diagnostic_candle_probe_frame(payload, authenticated=self.is_authenticated)
+            elif self._config.spot_market_data_only:
                 validate_spot_market_data_frame(
                     payload,
                     authenticated=self.is_authenticated,

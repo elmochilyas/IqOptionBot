@@ -110,6 +110,9 @@ def _enforce_live_account_selection(saved_credentials: bool, account_id: str | N
 async def _connect_live_client(
     saved_credentials: bool,
     account_id: str | None = None,
+    *,
+    allow_options_product_research: bool = False,
+    allow_5s_research: bool = False,
 ) -> tuple[HistoricalBroker, Cleanup]:
     """Open an explicitly authorized live read-only session.
 
@@ -123,6 +126,12 @@ async def _connect_live_client(
     from iqoption_research.auth.manager import AuthenticationManager
     from iqoption_research.auth.provider import IQOptionAuthProvider
     from iqoption_research.connectors.iqoption.client import AsyncIQOption
+    from iqoption_research.connectors.iqoption.protocol import (
+        HIGH_RES_5S_ACTIVE_IDS,
+        HIGH_RES_5S_TIMEFRAMES,
+        MULTI_ASSET_RESEARCH_ACTIVE_IDS,
+    )
+    from iqoption_research.connectors.iqoption.ws_client import ConnectionConfig
 
     auth = AuthenticationManager(provider=IQOptionAuthProvider())
     logged_in = await (
@@ -142,7 +151,19 @@ async def _connect_live_client(
             "Authenticated session is bound to a different account than the selected one."
         )
 
-    client = AsyncIQOption(ssid=session.ssid, offline=False)
+    if allow_5s_research:
+        cfg = ConnectionConfig(
+            spot_allowed_active_ids=HIGH_RES_5S_ACTIVE_IDS,
+            spot_allowed_timeframes=HIGH_RES_5S_TIMEFRAMES,
+        )
+    elif allow_options_product_research:
+        cfg = ConnectionConfig(
+            spot_allowed_active_ids=MULTI_ASSET_RESEARCH_ACTIVE_IDS,
+            spot_allowed_timeframes=(60,),
+        )
+    else:
+        cfg = ConnectionConfig()
+    client = AsyncIQOption(ssid=session.ssid, offline=False, config=cfg)
     client.assert_read_only()
     try:
         await client.connect()

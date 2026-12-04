@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import threading
 import tkinter as tk
+import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,11 +16,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from iqoption_research.desktop.collection_center_panel import CollectionCenterPanel
+from iqoption_research.desktop.collection_jobs_panel import CollectionJobsPanel
 from iqoption_research.desktop.core import STUDY, require_slot, slot_used, slots
+from iqoption_research.desktop.data_library_panel import DataLibraryPanel
 from iqoption_research.desktop.diagnostics_panel import ModelDiagnosticsPanel
 from iqoption_research.desktop.execution_center_panel import ExecutionCenterPanel
 from iqoption_research.desktop.laboratory_panel import ModelLaboratoryPanel
-from iqoption_research.desktop.overview_panel import OverviewPanel
+from iqoption_research.desktop.overview_panel import OverviewPanel, read_overview_snapshot
 from iqoption_research.desktop.process import SessionProcess, refresh
 from iqoption_research.desktop.settings_panel import SettingsPanel
 from iqoption_research.desktop.shadow_panel import ShadowEvaluationPanel
@@ -33,6 +39,12 @@ from iqoption_research.desktop.windows import DashboardMutex
 from iqoption_research.desktop.workstation import WorkstationPanels
 from iqoption_research.desktop_observation.journal import SidecarJournal
 from iqoption_research.desktop_observation.service import DesktopObservationService
+from iqoption_research.ml.forward_evaluation import export_forward_evidence
+from iqoption_research.research.daily_research import (
+    FROZEN_REFERENCES,
+    build_daily_research_plan,
+    run_daily_research_update,
+)
 from iqoption_research.research.prospective_eval import UnverifiedOutcomeProvenanceError
 from iqoption_research.research.prospective_pilot import (
     PilotStudySpecification,
@@ -46,6 +58,12 @@ class Dashboard:
         self.process = SessionProcess(root)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="offline-audit")
         self.pending: Future[dict[str, Any]] | None = None
+        self._overview_refresh_pending = False
+        self._daily_plan_future: Future[dict[str, Any]] | None = None
+        self._daily_plan: dict[str, Any] | None = None
+        self._daily_preview_requested = False
+        self._daily_cancel = threading.Event()
+        self._daily_thread: threading.Thread | None = None
         # Queue the authoritative offline audit before any panel queues its own
         # executor work, so startup evidence is not blocked behind tab scans.
         self.refresh()
@@ -174,8 +192,17 @@ class Dashboard:
         self.workspace_host.pack(fill="both", expand=True)
 
         # 1. Overview
-        self.overview_panel = OverviewPanel(self.workspace_host, on_navigate=self.navigate)
+        self.overview_panel = OverviewPanel(
+            self.workspace_host,
+            on_navigate=self.navigate,
+            on_preview_daily=self.preview_daily_update,
+            on_run_daily=self.start_daily_update,
+            on_cancel_daily=self.cancel_daily_update,
+            on_view_evidence=self.view_latest_evidence,
+            on_export_evidence=self.export_daily_evidence,
+        )
         self._workspaces["Overview"] = self.overview_panel
+        self._overview_future: Future[dict[str, Any]] | None = None
 
         # 2. Data Collection (Historical Backfill + Continuous Live Collection)
         self.collection_notebook = ttk.Notebook(self.workspace_host)
@@ -187,14 +214,17 @@ class Dashboard:
         # 3. Data Library & 7. Accounts (from WorkstationPanels)
         self.workstation_notebook = ttk.Notebook(self.workspace_host)
         self.accounts_notebook = ttk.Notebook(self.workspace_host)
+        self.data_library = DataLibraryPanel(self.workspace_host, dashboard=self)
         self.workstation = WorkstationPanels(
             self,
             self.workstation_notebook,
             account_notebook=self.accounts_notebook,
             collector_notebook=self.collection_notebook,
         )
+        self.collection_jobs = CollectionJobsPanel(self.collection_notebook, dashboard=self)
+        self.collection_notebook.add(self.collection_jobs, text="Collection Jobs")
         self._workspaces["Accounts"] = self.accounts_notebook
-        self._workspaces["Data Library"] = self.workstation_notebook
+        self._workspaces["Data Library"] = self.data_library
 
         # 4. AI Research
         self.ai_notebook = ttk.Notebook(self.workspace_host)
@@ -334,6 +364,258 @@ class Dashboard:
             button = getattr(self, "refresh_button", None)
             if button is not None:
                 button.state(["disabled"])
+        self.refresh_overview()
+
+    def refresh_overview(self) -> None:
+        if getattr(self, "closing", False):
+            return
+        if getattr(self, "_overview_future", None) is None:
+            self._overview_future = self.executor.submit(read_overview_snapshot, self.root)
+        else:
+            self._overview_refresh_pending = True
+
+    def preview_daily_update(self) -> None:
+        if self._daily_thread is not None and self._daily_thread.is_alive():
+            return
+        if self._daily_plan_future is None:
+            self._daily_preview_requested = True
+            self._daily_plan_future = self.executor.submit(build_daily_research_plan, self.root)
+
+    def _show_daily_preview(self, title: str, body: str) -> None:
+        """Show a durable, main-thread-owned preview/error window."""
+        existing = getattr(self, "_daily_preview_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.destroy()
+        window = tk.Toplevel(self.window)
+        self._daily_preview_window = window
+        window.title(title)
+        window.geometry("780x560")
+        window.minsize(620, 420)
+        window.transient(self.window)
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+        frame = ttk.Frame(window, padding=12)
+        frame.pack(fill="both", expand=True)
+        text = tk.Text(frame, wrap="word", font=("Consolas", 10), relief="flat")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        text.insert("1.0", body)
+        text.configure(state="disabled")
+        window.grab_set()
+        window.focus_force()
+
+    @staticmethod
+    def _format_daily_plan(plan: dict[str, Any]) -> str:
+        lines = [
+            "Read-only preview; no broker connection has been opened.",
+            f"Interval: {plan.get('requested_start_utc')} → {plan.get('requested_end_utc')}",
+            f"Feature warmup: {plan.get('feature_warmup_seconds')}s from "
+            f"{plan.get('feature_warmup_start_utc')}",
+            f"Reservation: R2 {plan.get('reservation_start_utc')} → {plan.get('r2_end_utc')}; "
+            f"R3 protected from {plan.get('r3_protected_start_utc')}",
+        ]
+        for item in plan.get("coverage", []):
+            gaps = item.get("missing_intervals", [])
+            lines.append(
+                f"{item['symbol']} {item['timeframe_seconds']}s: "
+                f"latest verified={item.get('latest_verified_boundary_utc') or 'N/A'}, "
+                f"missing intervals={len(gaps)}, expected candles="
+                f"{item.get('expected_missing_candles', 0):,}"
+            )
+            for gap in gaps[:3]:
+                lines.append(f"  {gap['from_utc']} → {gap['to_utc']}")
+            if len(gaps) > 3:
+                lines.append(f"  … and {len(gaps) - 3} more interval(s)")
+        for job in plan.get("pending_jobs", []):
+            lines.append(
+                f"Existing job {job['job_id']}: {job['status']} "
+                f"({job['symbol']} {job['timeframe_seconds']}s)"
+            )
+        for ref in plan.get("frozen_references", []):
+            lines.append(
+                f"{ref['objective']} {ref['frozen_model_id']}: "
+                f"cutoff={ref.get('effective_prospective_cutoff_utc', 'N/A')}, "
+                f"last evaluated={ref.get('latest_successful_decision_utc', 'N/A')}"
+            )
+        if plan.get("errors"):
+            lines.extend(["", "Blocked:", *[f"• {error}" for error in plan["errors"]]])
+        elif plan.get("reservation_exhausted"):
+            lines.extend([
+                "",
+                "R2 is exhausted; an explicitly approved evaluation reservation is required.",
+            ])
+        elif not plan.get("acquisition_required"):
+            lines.extend(["", "No missing market-data intervals are planned."])
+        return "\n".join(lines)
+
+    def start_daily_update(self) -> None:
+        plan = self._daily_plan
+        if plan is None:
+            self.preview_daily_update()
+            messagebox.showinfo(
+                "Daily Research Preview",
+                "The read-only plan is being prepared. Review it, then choose Run Daily Research Update.",
+                parent=self.window,
+            )
+            return
+        if self._daily_thread is not None and self._daily_thread.is_alive():
+            messagebox.showwarning("Daily Research Update", "A daily operation is already active.")
+            return
+        if self.workstation.busy() or self.collection_center.operation_active:
+            messagebox.showwarning(
+                "Daily Research Update",
+                "Stop or finish the active collection/research operation before starting the daily run.",
+                parent=self.window,
+            )
+            return
+        try:
+            generated_at = datetime.fromisoformat(str(plan["generated_at_utc"]))
+            fresh_end = (int(datetime.now(UTC).timestamp()) // (24 * 60 * 60)) * (24 * 60 * 60)
+            plan_end = int(datetime.fromisoformat(str(plan["requested_end_utc"])).timestamp())
+        except (KeyError, TypeError, ValueError):
+            generated_at = datetime.min.replace(tzinfo=UTC)
+            fresh_end = 0
+            plan_end = -1
+        interval_changed = plan_end != fresh_end and not plan.get("reservation_exhausted")
+        if (datetime.now(UTC) - generated_at).total_seconds() > 300 or interval_changed:
+            self._daily_plan = None
+            self.preview_daily_update()
+            messagebox.showinfo(
+                "Daily Research Preview",
+                "Coverage or the completed-day boundary may have changed. Review the refreshed preview, then run.",
+                parent=self.window,
+            )
+            return
+        if not plan.get("can_run"):
+            messagebox.showerror(
+                "Daily Research Update",
+                self._format_daily_plan(plan),
+                parent=self.window,
+            )
+            return
+        account_id = self.workstation.selection.selected
+        if plan.get("acquisition_required") and not account_id:
+            messagebox.showerror(
+                "Account Required",
+                "Select an authorized saved account before collecting missing intervals.",
+                parent=self.window,
+            )
+            return
+        if not messagebox.askyesno(
+            "Confirm Daily Research Update",
+            self._format_daily_plan(plan)
+            + "\n\nContinue with a read-only broker connection only after this confirmation? "
+            "No fitting, retraining, orders, or wallet changes will occur.",
+            parent=self.window,
+        ):
+            return
+        self._daily_cancel.clear()
+        self.overview_panel.set_daily_operation_active(True, "Starting")
+        self._daily_thread = threading.Thread(
+            target=self._run_daily_update_worker,
+            args=(account_id, bool(plan.get("acquisition_required"))),
+            name="daily-research-update",
+            daemon=True,
+        )
+        self._daily_thread.start()
+
+    def _run_daily_update_worker(self, account_id: str | None, acquisition_required: bool) -> None:
+        def _post_progress(stage: str, detail: str) -> None:
+            with contextlib.suppress(tk.TclError):
+                self.window.after(
+                    0,
+                    lambda: self.overview_panel.set_daily_operation_active(
+                        True, f"{stage}: {detail}"
+                    ),
+                )
+
+        async def _run() -> dict[str, Any]:
+            client = None
+            cleanup = None
+            if acquisition_required:
+                from iqoption_research.cli.commands.backfill_cmd import _connect_live_client
+
+                client, cleanup = await _connect_live_client(
+                    saved_credentials=True,
+                    account_id=account_id,
+                    allow_options_product_research=True,
+                    allow_5s_research=True,
+                )
+            try:
+                return await run_daily_research_update(
+                    self.root,
+                    client=client,
+                    account_id=account_id,
+                    cancel_check=self._daily_cancel.is_set,
+                    progress=_post_progress,
+                )
+            finally:
+                if cleanup is not None:
+                    await cleanup()
+
+        try:
+            result = asyncio.run(_run())
+            status = str(result.get("status", "COMPLETED"))
+            detail = (
+                "No new eligible observations were available."
+                if status == "NO_NEW_OBSERVATIONS"
+                else f"Daily research update {status.lower()}."
+            )
+            self.window.after(0, lambda: self._finish_daily_update(status, detail))
+        except Exception as exc:  # noqa: BLE001 - report the worker's stage-specific failure
+            message = f"{type(exc).__name__}: {exc}"
+            with contextlib.suppress(tk.TclError):
+                self.window.after(0, lambda: self._finish_daily_update("FAILED", message))
+
+    def _finish_daily_update(self, status: str, message: str) -> None:
+        self._daily_thread = None
+        self.overview_panel.set_daily_operation_active(False, status)
+        self.refresh_overview()
+        if status in {"FAILED", "CANCELLED"}:
+            messagebox.showerror("Daily Research Update", message, parent=self.window)
+        else:
+            messagebox.showinfo("Daily Research Update", message, parent=self.window)
+
+    def cancel_daily_update(self) -> None:
+        if self._daily_thread is None or not self._daily_thread.is_alive():
+            return
+        getattr(self, "_daily_cancel", threading.Event()).set()
+        self.overview_panel.set_daily_operation_active(True, "Cancellation requested")
+
+    def view_latest_evidence(self) -> None:
+        paths = [
+            self.root / "data" / "forward_models" / model_id / f"evidence_export_{model_id}.json"
+            for model_id, _ in FROZEN_REFERENCES
+        ]
+        existing = [path for path in paths if path.is_file()]
+        if not existing:
+            messagebox.showinfo(
+                "Latest Evidence",
+                "No frozen dispersion evidence export is available in this worktree.",
+                parent=self.window,
+            )
+            return
+        latest = max(existing, key=lambda path: path.stat().st_mtime)
+        webbrowser.open(latest.resolve().as_uri())
+
+    def export_daily_evidence(self) -> None:
+        try:
+            paths = [
+                export_forward_evidence(self.root, model_id) for model_id, _ in FROZEN_REFERENCES
+            ]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            messagebox.showerror(
+                "Evidence Export Failed",
+                f"{type(exc).__name__}: {exc}",
+                parent=self.window,
+            )
+            return
+        messagebox.showinfo(
+            "Evidence Exported",
+            "\n".join(str(path) for path in paths),
+            parent=self.window,
+        )
 
     def start(self) -> None:
         if hasattr(self, "workstation") and self.workstation.busy():
@@ -368,6 +650,7 @@ class Dashboard:
 
     def close(self) -> None:
         self.closing = True
+        getattr(self, "_daily_cancel", threading.Event()).set()
         self.stop()
         exec_center = getattr(self, "execution_center", None)
         if exec_center is not None and hasattr(exec_center, "shutdown"):
@@ -383,9 +666,54 @@ class Dashboard:
             return
         self._finalize_close()
 
+    def sync_account_header(self) -> None:
+        """Synchronize the global header and overview from the authoritative account and process state."""
+        ws = getattr(self, "workstation", None)
+        sel = ws.selection if ws is not None else None
+        label = sel.accounts.get(sel.selected) if (sel is not None and sel.selected) else None
+        live = self.process.live_state()
+        conn = str(live.get("connection", "DISCONNECTED")).upper()
+        active_child = self.process.child is not None
+        active_kind = self.process.kind if active_child else "idle"
+
+        if hasattr(self, "hdr_account"):
+            if not label:
+                acct_text = "Account: None"
+            elif active_child and conn == "CONNECTED":
+                acct_text = f"Account: {label} (Connected · {active_kind})"
+            elif active_child and conn in ("CONNECTING", "RECONNECTING", "STOPPING"):
+                acct_text = f"Account: {label} ({conn.title()})"
+            elif conn == "FAILED":
+                acct_text = f"Account: {label} (Failed)"
+            else:
+                acct_text = f"Account: {label} (Saved · Offline)"
+            self.hdr_account.configure(text=acct_text)
+
+        if hasattr(self, "hdr_conn"):
+            tone = {
+                "CONNECTED": "success",
+                "CONNECTING": "warning",
+                "RECONNECTING": "warning",
+                "STOPPING": "warning",
+                "FAILED": "error",
+            }.get(conn, "neutral")
+            self.hdr_conn.set(conn, state=tone)
+
+        if hasattr(self, "overview_panel"):
+            overview_state: dict[str, Any] = {
+                "connection": conn,
+                "active_job": active_kind if active_child else None,
+                "active_job_state": conn if active_child else "Idle",
+            }
+            if sel is not None:
+                overview_state["accounts_count"] = len(sel.accounts)
+                overview_state["selected_account"] = label or "None"
+            self.overview_panel.update_state(overview_state)
+
     def render(self) -> None:
         if self.snapshot is None:
             return
+        self.sync_account_header()
         snapshot = self.snapshot
         status, study = snapshot["status"], snapshot["study"]
         connection = self.process.live_state().get("connection", "DISCONNECTED")
@@ -533,6 +861,40 @@ class Dashboard:
         self.clock.configure(
             text=f"{now:%H:%M:%S} UTC · {now.astimezone(self.local_zone):%H:%M} Local"
         )
+        self.sync_account_header()
+        ov_fut = getattr(self, "_overview_future", None)
+        if ov_fut is not None and ov_fut.done():
+            self._overview_future = None
+            try:
+                overview = ov_fut.result()
+            except Exception as exc:  # noqa: BLE001 - surface snapshot failures without stale data
+                self.state.configure(text=f"Overview refresh failed: {type(exc).__name__}: {exc}")
+                if self._overview_refresh_pending and not self.closing:
+                    self._overview_refresh_pending = False
+                    self._overview_future = self.executor.submit(read_overview_snapshot, self.root)
+                else:
+                    self._overview_refresh_pending = False
+            else:
+                if self._overview_refresh_pending and not self.closing:
+                    self._overview_refresh_pending = False
+                    self._overview_future = self.executor.submit(read_overview_snapshot, self.root)
+                else:
+                    self.overview_panel.apply_snapshot(overview)
+        plan_future = getattr(self, "_daily_plan_future", None)
+        if plan_future is not None and plan_future.done():
+            self._daily_plan_future = None
+            try:
+                self._daily_plan = plan_future.result()
+                if self._daily_preview_requested:
+                    self._show_daily_preview(
+                        "Daily Research Preview", self._format_daily_plan(self._daily_plan)
+                    )
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self._show_daily_preview(
+                    "Daily Research Preview — Error", f"{type(exc).__name__}: {exc}"
+                )
+            finally:
+                self._daily_preview_requested = False
         if self.pending is not None and self.pending.done():
             try:
                 self.snapshot = self.pending.result()

@@ -267,6 +267,16 @@ class ExperimentRunner:
             sid = target_snap.manifest.snapshot_id
             raise ValueError(f"Snapshot '{sid}' failed cryptographic integrity check.")
 
+        from iqoption_research.research.reservations import assert_development_snapshot_allowed
+
+        assert_development_snapshot_allowed(
+            self.dataset_manager.root,
+            from_ts=target_snap.manifest.from_ts,
+            to_ts=target_snap.manifest.to_ts,
+            purpose="DEVELOPMENT",
+            snapshot_id=target_snap.manifest.snapshot_id,
+        )
+
         all_candles = target_snap.load_candles()
 
         # 2. Build and verify 4-way chronological partition manifest
@@ -298,8 +308,11 @@ class ExperimentRunner:
 
         suite_hash = hashlib.sha256(exp_plan.plan_id.encode()).hexdigest()[:8]
         suite_id = f"suite_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}_{suite_hash}"
+        summary_dir = self.repo_root / DEFAULT_EXPERIMENTS_DIR / suite_id
+        summary_dir.mkdir(parents=True, exist_ok=True)
 
         reports: list[WalkForwardEvaluationReport] = []
+        prediction_artifacts: dict[str, str] = {}
         completed = 0
         failed = 0
         total = len(trials_to_run)
@@ -331,6 +344,8 @@ class ExperimentRunner:
             )
 
             try:
+                pred_rows: list[dict[str, Any]] = []
+                fold_bounds: list[dict[str, Any]] = []
                 rep = run_walk_forward_evaluation(
                     candles=dev_candles,
                     pipeline=pipe,
@@ -345,7 +360,28 @@ class ExperimentRunner:
                     min_selected_samples=exp_plan.min_selected_samples,
                     min_coverage=exp_plan.min_coverage,
                     bootstrap_replicates=2000,
+                    out_predictions=pred_rows,
+                    out_fold_boundaries=fold_bounds,
                 )
+                from iqoption_research.ml.prediction_evidence import save_trial_predictions_parquet
+
+                p_path, _ = save_trial_predictions_parquet(
+                    summary_dir,
+                    trial_id=trial.trial_id,
+                    suite_id=suite_id,
+                    snapshot_id=target_snap.manifest.snapshot_id,
+                    snapshot_sha256=target_snap.manifest.sha256_checksum,
+                    partition_manifest_id=manifest.manifest_id,
+                    partition_manifest_sha256=manifest.manifest_sha256,
+                    model_family=trial.model_family,
+                    feature_set=trial.feature_set,
+                    horizon_bars=int(spec.horizon_bars),
+                    calibration_method=trial.calibration_method,
+                    confidence_threshold=float(trial.confidence_threshold),
+                    rows=pred_rows,
+                    fold_boundaries=fold_bounds,
+                )
+                prediction_artifacts[trial.trial_id] = str(p_path.relative_to(summary_dir))
                 reports.append(rep)
                 completed += 1
                 # Save to db
@@ -400,10 +436,57 @@ class ExperimentRunner:
         )
 
         # Save summary JSON
-        summary_dir = self.repo_root / DEFAULT_EXPERIMENTS_DIR / suite_id
-        summary_dir.mkdir(parents=True, exist_ok=True)
+        summary_dict = summary.to_dict()
+        summary_dict["prediction_artifacts"] = prediction_artifacts
         (summary_dir / "summary.json").write_text(
-            json.dumps(summary.to_dict(), indent=2), encoding="utf-8"
+            json.dumps(summary_dict, indent=2), encoding="utf-8"
+        )
+
+        # Persist family-wide Holm-Bonferroni statistical comparisons & decisions
+        from iqoption_research.ml.prediction_evidence import load_trial_predictions_parquet
+        from iqoption_research.ml.research_engine import evaluate_trial_from_prediction_evidence
+
+        n_non_base = max(
+            1,
+            sum(
+                1
+                for r in reports
+                if r.model_family
+                not in (
+                    "majority_class",
+                    "seeded_random",
+                    "rule_based_momentum",
+                    "rule_based_reversal",
+                )
+            ),
+        )
+        comparisons: dict[str, Any] = {}
+        for r in reports:
+            rel = prediction_artifacts.get(r.trial_id)
+            if not rel:
+                continue
+            try:
+                df_p, _ = load_trial_predictions_parquet(summary_dir / rel)
+                payout_r, paired_r, dec_r = evaluate_trial_from_prediction_evidence(
+                    r, df_p, n_hypotheses=n_non_base
+                )
+                comparisons[r.trial_id] = {
+                    "payout": payout_r.to_dict(),
+                    "paired": paired_r.to_dict(),
+                    "decision": dec_r.to_dict(),
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Skipping statistical comparison for %s: %s", r.trial_id, exc)
+        (summary_dir / "statistical_comparisons.json").write_text(
+            json.dumps(
+                {
+                    "suite_id": suite_id,
+                    "n_hypotheses_family": n_non_base,
+                    "comparisons": comparisons,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
         )
 
         return summary

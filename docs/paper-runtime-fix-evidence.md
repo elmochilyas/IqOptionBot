@@ -355,4 +355,3 @@ Fields omitted here only for readability are the pre-existing provenance and
 verification columns, which are present in the record and unchanged. Legacy
 records that predate the field load with `expiry_ts: null`; no historical file
 is rewritten.
-

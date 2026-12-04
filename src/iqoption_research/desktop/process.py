@@ -20,6 +20,7 @@ from iqoption_research.desktop.core import (
 )
 from iqoption_research.desktop.windows import ChildJob
 from iqoption_research.market_data import extended
+from iqoption_research.market_data.collection_policy import get_policy
 from iqoption_research.market_data.extended import (
     MarketCloseBeforeDeadlineError,
     ScheduledMarketClosure,
@@ -93,9 +94,16 @@ class SessionProcess:
         minutes: int,
         *,
         allow_shortened: bool = False,
+        policy_name: str = "LEGACY_PHASE38",
+        until_stopped: bool = False,
+        target_eligible_candles: int | None = None,
     ) -> None:
         self.require_idle()
-        validate_duration(minutes)
+        policy = get_policy(policy_name)
+        if policy_name == "LEGACY_PHASE38" and not until_stopped:
+            validate_duration(minutes)
+        else:
+            policy.validate(minutes, until_stopped=until_stopped)
         from datetime import UTC, datetime
 
         now_utc = datetime.now(UTC)
@@ -109,7 +117,7 @@ class SessionProcess:
             ) from exc
 
         # When running in live execution (not bypassed in unit mocks), verify duration fit.
-        if require_regular_market == extended.require_regular_market:
+        if not until_stopped and require_regular_market == extended.require_regular_market:
             fit = assess_duration_market_fit(now_utc, minutes)
             if not fit.fits and not allow_shortened:
                 raise MarketCloseBeforeDeadlineError(
@@ -133,6 +141,8 @@ class SessionProcess:
             "--yes-i-understand",
             "--minutes",
             str(minutes),
+            "--policy",
+            policy.name,
             "--account-id",
             account_id,
             "--cancel-file",
@@ -140,10 +150,14 @@ class SessionProcess:
             "--status-file",
             str(control / "status.json"),
         ]
+        if until_stopped:
+            args.append("--until-stopped")
+        if target_eligible_candles is not None:
+            args.extend(["--target-eligible-candles", str(target_eligible_candles)])
         if allow_shortened:
             args.append("--allow-shortened-session")
         self._launch(args, control, "collector")
-        self.hard_deadline = time.monotonic() + minutes * 60
+        self.hard_deadline = None if until_stopped else time.monotonic() + minutes * 60
 
     def start_prospective_shadow(
         self,
@@ -242,12 +256,53 @@ class SessionProcess:
     def live_state(self) -> dict[str, Any]:
         if self.child is None:
             return {**self.last_state, "connection": "DISCONNECTED"}
+        if self.child.poll() is not None:
+            # Child exited before poll() reaped it; never report stale CONNECTED.
+            return {
+                **self.last_state,
+                "connection": "FAILED"
+                if str(self.last_state.get("connection", "")).upper() == "FAILED"
+                else "DISCONNECTED",
+                "stale_process": True,
+            }
+        raw_state: dict[str, Any] = {}
         if self.control is not None:
             try:
-                return dict(json.loads((self.control / "status.json").read_text(encoding="utf-8")))
+                loaded = json.loads((self.control / "status.json").read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw_state = loaded
             except (OSError, ValueError, TypeError):
-                pass
-        return {"connection": "STARTING" if self.kind != "account-entry" else "DISCONNECTED"}
+                raw_state = {}
+        if self.stopping_at is not None:
+            return {**raw_state, "connection": "STOPPING"}
+        if self.kind == "account-entry":
+            return {**raw_state, "connection": "DISCONNECTED"}
+
+        conn_raw = str(raw_state.get("connection") or "").upper()
+        if conn_raw in (
+            "CONNECTED",
+            "CONNECTING",
+            "RECONNECTING",
+            "STOPPING",
+            "FAILED",
+            "DISCONNECTED",
+        ):
+            conn = conn_raw
+        elif conn_raw == "STARTING":
+            conn = "CONNECTING"
+        else:
+            conn = "CONNECTING"
+
+        # Detect stale worker status heartbeat (> 90s old) if updated_at_ts is provided.
+        updated_ts = raw_state.get("updated_at_ts")
+        if (
+            conn == "CONNECTED"
+            and isinstance(updated_ts, (int, float))
+            and (time.time() - float(updated_ts)) > 90.0
+        ):
+            return {**raw_state, "connection": "RECONNECTING", "stale_status": True}
+
+        return {**raw_state, "connection": conn}
 
     def _launch(self, args: list[str], control: Path, kind: str) -> None:
         self.require_idle()
